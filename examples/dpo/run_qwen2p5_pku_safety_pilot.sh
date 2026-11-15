@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-USAGE="Usage: bash $0 [--mismatch20] [--smoke | --resume RUN_DIR] /path/to/sft/exported_model [seed ...]"
+USAGE="Usage: bash $0 [--mismatch20] [--self-filter] [--smoke | --resume RUN_DIR] /path/to/sft/exported_model [seed ...]"
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
   echo "$USAGE"
   echo "Default seed: 0. Defaults for gradient flip: MAX_FLIP_PERCENT=10 FLIP_FREQUENCY=1."
   echo "Pilot methods: vanilla_dpo self_inf_flip random_flip reward_flip."
   echo "--mismatch20: global cross_response_flip on 20% of training pairs; runs vanilla_dpo and self_inf_flip at frequencies 1 and 2."
+  echo "--self-filter: run only Self-DTV filtering. Formal mismatch runs both frequencies 1 and 2."
   echo "Optional environment setting: PYTHON_BIN."
   echo "TRAIN_PAIRS and MAX_STEPS default to 4096 and 16 (pilot), or 1536 and 4 (smoke)."
   echo "Requires one worker with four local v5p TPU devices."
@@ -16,6 +17,11 @@ fi
 CORRUPTION_CONFIG=clean
 if [[ "${1:-}" == "--mismatch20" ]]; then
   CORRUPTION_CONFIG=global_mismatch20
+  shift
+fi
+SELF_FILTER=0
+if [[ "${1:-}" == "--self-filter" ]]; then
+  SELF_FILTER=1
   shift
 fi
 SMOKE=0
@@ -61,6 +67,13 @@ else
   if [[ "$CORRUPTION_CONFIG" == global_mismatch20 ]]; then
     METHODS=(vanilla_dpo self_inf_flip_freq1 self_inf_flip_freq2)
     RUN_PREFIX=pku_safety_mismatch20
+  fi
+fi
+if (( SELF_FILTER )); then
+  RUN_PREFIX+=_self_filter
+  METHODS=(self_inf_filter)
+  if (( ! SMOKE )) && [[ "$CORRUPTION_CONFIG" == global_mismatch20 ]]; then
+    METHODS=(self_inf_filter_freq1 self_inf_filter_freq2)
   fi
 fi
 MAX_FLIP_PERCENT="${MAX_FLIP_PERCENT:-10}"
@@ -135,6 +148,16 @@ if [[ -n "$RESUME_ROOT" ]]; then
     echo "Resume must use the original run's --mismatch20 setting." >&2
     exit 2
   fi
+  if [[ "${RESUME_ROOT##*/}" == pku_safety_self_filter_* ||
+        "${RESUME_ROOT##*/}" == pku_safety_mismatch20_self_filter_* ]]; then
+    previous_self_filter=1
+  else
+    previous_self_filter=0
+  fi
+  if (( previous_self_filter != SELF_FILTER )); then
+    echo "Resume must use the original run's --self-filter setting." >&2
+    exit 2
+  fi
   PILOT_ROOT="$RESUME_ROOT"
 else
   PILOT_ROOT="$(mktemp -d "$RUNS_ROOT/${RUN_PREFIX}_$(date +%Y%m%d_%H%M%S)_XXXXXX")"
@@ -161,8 +184,8 @@ for seed in "${SEEDS[@]}"; do
     variant="$method"
     method_frequency="$FLIP_FREQUENCY"
     case "$method" in
-      self_inf_flip_freq[12])
-        variant=self_inf_flip
+      self_inf_flip_freq[12]|self_inf_filter_freq[12])
+        variant="${method%_freq*}"
         method_frequency="${method##*freq}"
         ;;
     esac
@@ -272,7 +295,7 @@ PY
       fi
     fi
     if (( SMOKE )); then
-      completed_steps="$(awk '/DTV flip step=/ {count++} END {print count+0}' "$train_log")"
+      completed_steps="$(awk '/DTV (flip|filter) step=/ {count++} END {print count+0}' "$train_log")"
       if (( completed_steps != MAX_STEPS )); then
         echo "Smoke expected $MAX_STEPS updates and logged $completed_steps. See $train_log." >&2
         exit 1

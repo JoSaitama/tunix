@@ -34,6 +34,7 @@ SUPPORTED_VARIANTS = (
     "reward_based_filtering_filt5",
     "reward_based_filtering_filt10",
     "self_inf",
+    "self_inf_filter",
     "self_inf_flip",
     "self_inf_flip10",
     "random_flip",
@@ -78,6 +79,7 @@ METHOD_DISPLAY = {
     "reward_based_filtering_filt10": "Reward-based Filtering (10%)",
     "reward_based_filtering_filt5": "Reward-based Filtering (5%)",
     "self_inf": "Self-DTV (ours)",
+    "self_inf_filter": "Self-DTV Gradient Filter",
     "self_inf_flip": "Self-DTV Gradient Flip",
     "self_inf_flip10": "Self-DTV Gradient Flip (up to 10%)",
     "random_flip": "Random Gradient Flip",
@@ -249,6 +251,7 @@ def _normalize_variant(variant: str) -> str:
       "reward_based_filtering_5": "reward_based_filtering_filt5",
       "reward_based_filtering_5pct": "reward_based_filtering_filt5",
       "self_inf": "self_inf",
+      "self_inf_filter": "self_inf_filter",
       "self_inf_flip": "self_inf_flip",
       "self_inf_flip10": "self_inf_flip10",
       "random_flip": "random_flip",
@@ -489,7 +492,7 @@ def prepare_launch_config(
   if trainer_variant == "vanilla_dpo":
     cfg.dpo_config.use_dynamic_batch_curation = False
   elif trainer_variant in (
-      "self_inf_flip", "self_inf_flip10", "random_flip", "reward_flip"
+      "self_inf_filter", "self_inf_flip", "self_inf_flip10", "random_flip", "reward_flip"
   ):
     cfg.dpo_config.use_dynamic_batch_curation = True
     cfg.dpo_config.curation_variant = trainer_variant

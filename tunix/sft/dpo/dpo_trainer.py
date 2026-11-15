@@ -275,6 +275,7 @@ def _normalize_curation_variant(variant: str) -> str:
       "random_pair_filtering": "random_pair_filtering",
       "reward_based_filtering": "reward_based_filtering",
       "self_inf_batch": "self_inf_batch",
+      "self_inf_filter": "self_inf_filter",
       "self_inf_flip": "self_inf_flip",
       "self_inf_flip10": "self_inf_flip10",
       "random_flip": "random_flip",
@@ -315,7 +316,7 @@ def _normalize_curation_variant(variant: str) -> str:
         "'reward-based-filtering', 'self_inf_batch', 'self-inf-batch', "
         "'self_inf_norm', 'self-inf-norm', 'dtv_norm', "
         "'self_inf_loo', 'self-inf-loo', 'self_inf_loo_cos', "
-        "'self-inf-loo-cos', 'self_inf_flip', 'self_inf_flip10', "
+        "'self-inf-loo-cos', 'self_inf_filter', 'self_inf_flip', 'self_inf_flip10', "
         "'random_flip', 'reward_flip', "
         "or 'self_influence_batch'. "
         f"Received: {variant!r}"
@@ -785,21 +786,19 @@ def _flip_scheduled(completed_updates: jax.Array, frequency: int) -> jax.Array:
 _FLIP_VARIANTS = ("self_inf_flip", "random_flip", "reward_flip")
 
 
-def aggregate_gradient_flip_step(
+def _select_scheduled_gradients(
     per_sample_grads: Any,
-    per_sample_losses: jax.Array,
     per_sample_aux: dict[str, jax.Array],
     *,
+    window_size: int,
     variant: str,
     quota: int,
     enabled: bool | jax.Array,
     curation_seed: int = 0,
     window_seed: int | jax.Array = 0,
-) -> tuple[Any, jax.Array, dict[str, jax.Array]]:
-  """Selects gradients for sign reversal, then averages the full window."""
-  window_size = per_sample_losses.shape[0]
-
-  def select_flips():
+) -> tuple[jax.Array, jax.Array]:
+  """Returns the shared sample selection for scheduled flip and filter updates."""
+  def select_samples():
     if variant == "random_flip":
       base_key = jax.random.PRNGKey(jnp.asarray(curation_seed, dtype=jnp.uint32))
       key = jax.random.fold_in(base_key, jnp.asarray(window_seed, dtype=jnp.uint32))
@@ -813,7 +812,7 @@ def aggregate_gradient_flip_step(
     def reject_nonfinite():
       def fail():
         raise FloatingPointError(
-            f"DPO gradient flip encountered nonfinite scores for {variant}."
+            f"DPO gradient selection encountered nonfinite scores for {variant}."
         )
 
       jax.debug.callback(fail)
@@ -826,10 +825,30 @@ def aggregate_gradient_flip_step(
     negative = scores < 0
     return negative & (ranks < quota), negative.sum(dtype=jnp.int32)
 
-  flip_mask, negative_count = jax.lax.cond(
+  return jax.lax.cond(
       enabled,
-      select_flips,
+      select_samples,
       lambda: (jnp.zeros(window_size, dtype=bool), jnp.int32(-1)),
+  )
+
+
+def aggregate_gradient_flip_step(
+    per_sample_grads: Any,
+    per_sample_losses: jax.Array,
+    per_sample_aux: dict[str, jax.Array],
+    *,
+    variant: str,
+    quota: int,
+    enabled: bool | jax.Array,
+    curation_seed: int = 0,
+    window_seed: int | jax.Array = 0,
+) -> tuple[Any, jax.Array, dict[str, jax.Array]]:
+  """Selects gradients for sign reversal, then averages the full window."""
+  flip_mask, negative_count = _select_scheduled_gradients(
+      per_sample_grads, per_sample_aux,
+      window_size=per_sample_losses.shape[0],
+      variant=variant, quota=quota, enabled=enabled,
+      curation_seed=curation_seed, window_seed=window_seed,
   )
 
   def signed_mean(grad):
@@ -848,6 +867,38 @@ def aggregate_gradient_flip_step(
       "dbc/flip_ratio": flip_mask.mean(),
   })
   return final_grads, per_sample_losses.mean(), aux
+
+
+def aggregate_self_influence_filter_step(
+    per_sample_grads: Any,
+    per_sample_losses: jax.Array,
+    per_sample_aux: dict[str, jax.Array],
+    per_sample_grad_norms: jax.Array,
+    *,
+    quota: int,
+    enabled: bool | jax.Array,
+) -> tuple[Any, jax.Array, dict[str, jax.Array]]:
+  """Drops up to quota strictly negative DTV samples and averages survivors."""
+  drop_mask, negative_count = _select_scheduled_gradients(
+      per_sample_grads, per_sample_aux,
+      window_size=per_sample_losses.shape[0],
+      variant="self_inf_filter", quota=quota, enabled=enabled,
+  )
+  _, mean_norm, std_norm = _finite_mean_and_std(per_sample_grad_norms)
+  return _finalize_curated_step(
+      per_sample_grads=per_sample_grads,
+      per_sample_losses=per_sample_losses,
+      per_sample_aux=per_sample_aux,
+      per_sample_grad_norms=per_sample_grad_norms,
+      keep_mask=~drop_mask,
+      grad_norm_mean=mean_norm,
+      grad_norm_std=std_norm,
+      extra_aux={
+          "dbc/filter_enabled": jnp.asarray(enabled, dtype=jnp.float32),
+          "dbc/filter_quota": jnp.where(enabled, quota, 0).astype(jnp.float32),
+          "dbc/num_negative_scores": negative_count.astype(jnp.float32),
+      },
+  )
 
 
 def aggregate_self_influence_flip_step(
@@ -1335,6 +1386,8 @@ class CuratedDPOTrainer(DPOTrainer):
         "dbc/self_inf_dot_threshold": np.mean,
         "dbc/flip_enabled": np.mean,
         "dbc/flip_quota": np.mean,
+        "dbc/filter_enabled": np.mean,
+        "dbc/filter_quota": np.mean,
         "dbc/num_negative_scores": np.mean,
         "dbc/num_samples_flipped": np.mean,
         "dbc/flip_ratio": np.mean,
@@ -1579,6 +1632,21 @@ class CuratedDPOTrainer(DPOTrainer):
           str(int(negatives)) if negatives >= 0 else "n/a",
           int(flipped),
       )
+    elif self.curation_variant == "self_inf_filter":
+      enabled, quota, negatives, filtered = jax.device_get((
+          aux["dbc/filter_enabled"],
+          aux["dbc/filter_quota"],
+          aux["dbc/num_negative_scores"],
+          aux["dbc/num_samples_filtered"],
+      ))
+      logging.info(
+          "DTV filter step=%d enabled=%d quota=%d negatives=%s filtered=%d",
+          self._train_steps + 1,
+          int(enabled),
+          int(quota),
+          str(int(negatives)) if negatives >= 0 else "n/a",
+          int(filtered),
+      )
     assert self._buffered_train_metrics is not None
     for metric_name, op in self._dbc_aux_metrics_to_log.items():
       if metric_name not in aux:
@@ -1645,6 +1713,15 @@ class CuratedDPOTrainer(DPOTrainer):
           enabled=_flip_scheduled(window_seed, self.dpo_config.flip_frequency),
           curation_seed=self.curation_seed,
           window_seed=window_seed,
+      )
+    elif self.curation_variant == "self_inf_filter":
+      final_grads, final_loss, final_aux = aggregate_self_influence_filter_step(
+          per_sample_grads, per_sample_losses, per_sample_aux,
+          per_sample_grad_norms,
+          quota=_even_flip_quota(
+              per_sample_losses.shape[0], self.dpo_config.max_flip_percent
+          ),
+          enabled=_flip_scheduled(window_seed, self.dpo_config.flip_frequency),
       )
     elif self.curation_variant == "self_inf_flip10":
       final_grads, final_loss, final_aux = aggregate_self_influence_flip10_step(

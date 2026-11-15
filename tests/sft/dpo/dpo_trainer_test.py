@@ -521,6 +521,37 @@ class DPOTrainerTest(parameterized.TestCase):
       self.assertEqual(int(aux["dbc/flip_quota"]), 4 if enabled else 0)
       self.assertEqual(int(aux["dbc/num_samples_flipped"]), count if enabled else 0)
 
+  @parameterized.parameters(
+      ([-6, -5, -4, -3, -2, -1] + [2] * 26, 4),
+      ([-3, -2, -1] + [2] * 29, 3),
+      ([0] + [2] * 31, 0),
+  )
+  def test_self_influence_filter_averages_only_retained_samples(
+      self, values, dropped_count
+  ):
+    gradients = jnp.array(values, dtype=jnp.float32)
+    losses = jnp.arange(len(values), dtype=jnp.float32)
+    aggregate = jax.jit(lambda step: (
+        dpo_lib.aggregate_self_influence_filter_step(
+            {"w": gradients[:, None]}, losses, {"metric": losses},
+            jnp.abs(gradients),
+            quota=dpo_lib._even_flip_quota(len(values), 10),
+            enabled=dpo_lib._flip_scheduled(step, 2),
+        )
+    ))
+    for step in (0, 1, 2, 3):
+      enabled = step % 3 == 0
+      dropped = dropped_count if enabled else 0
+      final_grads, final_loss, aux = aggregate(jnp.uint32(step))
+      np.testing.assert_allclose(
+          final_grads["w"], [np.mean(values[dropped:])], atol=1e-6,
+      )
+      np.testing.assert_allclose(final_loss, np.mean(losses[dropped:]))
+      np.testing.assert_allclose(aux["metric"], np.mean(losses[dropped:]))
+      self.assertEqual(int(aux["dbc/filter_enabled"]), int(enabled))
+      self.assertEqual(int(aux["dbc/filter_quota"]), 4 if enabled else 0)
+      self.assertEqual(int(aux["dbc/num_samples_filtered"]), dropped)
+
   @parameterized.parameters("random_flip", "reward_flip")
   def test_flip_controls_use_the_quota_and_keep_the_full_denominator(
       self, variant
