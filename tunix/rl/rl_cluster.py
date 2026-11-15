@@ -639,15 +639,22 @@ class RLCluster:
     elif (
         actor_config.use_dynamic_batch_curation
         and dbc_variant == "self_inf"
-        and os.environ.get("TUNIX_DBC_SELF_INF_FLIP", "").strip().lower()
-        in ("1", "true", "yes", "on")
+        and (
+            os.environ.get("TUNIX_DBC_SELF_INF_FLIP", "").strip().lower()
+            in ("1", "true", "yes", "on")
+            or os.environ.get("TUNIX_DTV_FILTER", "").strip().lower()
+            in ("1", "true", "yes", "on")
+        )
     ):
       from tunix.rl import dtv_flip_trainer  # pylint: disable=g-import-not-at-top
       actor_trainer_cls = dtv_flip_trainer.DTVFlipTrainer
       actor_trainer_kwargs.update(
           dtv_flip_trainer.configuration_from_environment(os.environ)
       )
-      if actor_trainer_kwargs["random_flip_seed"] is not None:
+      if actor_trainer_kwargs["filter_only"]:
+        logging.info("dtv-filter: fixed-quota full-gradient filtering (frequency=%s).",
+                     actor_trainer_kwargs["frequency"])
+      elif actor_trainer_kwargs["random_flip_seed"] is not None:
         logging.info("random-flip: batch sampling with full-loss signs (seed=%s).",
                      actor_trainer_kwargs["random_flip_seed"])
       else:

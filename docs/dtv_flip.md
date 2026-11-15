@@ -89,6 +89,21 @@ TUNIX_DTV_FLIP_FREQUENCY=2 ./my_example/run_dtv_flip.sh random batch
 `flipped_indices`。DTV 评分和负分计数为 `null`。配额、实际翻转数及两种累计
 比例沿用 flip 日志字段。Random Flip checkpoint 同时校验采样 seed。
 
+## 定额 Self-Inf Filter
+
+`filter batch` 在启用步用完整 policy + KL 梯度做 batch DTV 打分，只过滤分数
+最低的负分 completion，最多使用当前 batch 的最近偶数配额。保留的梯度按保留数
+求均值。未启用步执行普通 GRPO 更新。
+
+```bash
+TUNIX_DTV_FLIP_BATCH_FRACTION=0.1 TUNIX_DTV_FLIP_FREQUENCY=2 \
+  ./my_example/run_dtv_flip.sh filter batch
+```
+
+这里复用 flip launcher 的环境变量。频率 2 启用第 1、3、5…步，16 条
+completion 的启用步最多过滤 2 条。JSONL 记录 `method=dtv-filter`、
+`filter_enabled`、`dtv_filter_quota` 和 `dtv_filter_count`，权重为 0 或 1。
+
 ## Checkpoint恢复
 
 周期保存和最终保存都包含 `dtv_flip_budget` metadata，记录配额模式、比例、

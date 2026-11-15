@@ -13973,3 +13973,19 @@ This file tracks engineering changes made in this repository.
 
 - 改动范围：`my_example/rebuttal/grpo_filter_audit.py`、`tests/my_example/grpo_filter_audit_test.py` 和 `develop.md`。仅在审计中转换合法千分位标准答案（如 `54,000`），不改模型回答提取、训练 reward、advantage、mask 或结果 schema；已成功完成的 seed5 结果仍可合并。
 - 验证与待办：CPU 审计 14 项通过，包含千分位、非法逗号、原模型回答提取不变；旧五 seed advantage 汇总 Markdown/JSON 逐字复现。Ruff E9/F 和 `git diff --check` 通过。未提交、推送或启动 TPU；失败的 Mismatch-20% 四 seed 队列须用新目录从 seed0 重启。
+
+## 2026-11-14 — 对齐 correctness 四 seed 与原 advantage 五 seed
+
+- 改动范围：无代码改动，仅更新 `develop.md`。用 Python 标准库读取两份 correctness 附件与原 20 个 advantage run。核对每条分组分母、正确/不正确边际和四 seed 汇总；两份附件只包含 0/13/21/42，不把原 advantage 的 seed5 当作 correctness 数据。
+- 结果：重叠的 16 个 method × condition × seed 总删除数/候选数完全一致。Clean DTV 58/2048、LOO 400/2048；Mismatch-20% DTV 59/2048、LOO 414/2048。加原 advantage 的 seed5 后为 74/2560、531/2560、92/2560、531/2560。所有 advantage 零值候选均未过滤；总体仍包括它们。历史正式 691 步与新前 32 步另列，不按单条记录合并独立运行。
+- 验证与待办：离线对照逐 seed 与 pooled counts、污染分层和非零 advantage 分母；`git diff --check -- develop.md` 通过。两份 seed5 correctness 原始或汇总产物仍待提供，不需要因此重跑；未访问远端。
+
+- 32 步表复核：无代码改动，仅更新本日志。从逐 seed advantage 汇总重算正/负/零与总体，确认用户 LaTeX 中四行正负百分比正确；限制到 correctness 附件的四 seed 后，每方法每条件的两种分层总计完全相等。此次不引用 691 步比例，五 seed correctness 不补猜。验证：Python 计数断言与 `git diff --check -- develop.md` 通过。
+
+- 补齐 seed5：无代码改动，仅更新本日志。合并用户提供的 seed5 correctness 与两份四 seed 附件。Clean DTV/LOO 正确过滤 44/1232、235/1240，未答对 30/1328、296/1320；Mismatch-20% 为 52/1267、239/1236 和 40/1293、292/1324。四个总体均与五 seed advantage 一致（74、531、92、531 / 2560），且逐 seed 总数也一致。验证：Python 断言与 `git diff --check -- develop.md` 通过；未执行训练。
+
+## 2026-11-15 — 添加 clean GSM8K 隔步定额 Self-Inf Filter
+
+- 改动范围与文件：`my_example/run_dtv_flip.sh`、`tunix/rl/dtv_flip_trainer.py`、`tunix/rl/rl_cluster.py`、`tests/rl/dtv_flip_trainer_test.py`、`docs/dtv_flip.md`、`develop.md`。旧 Self-Inf filter 每步过滤负分，没有固定配额或频次。新增 `filter batch` 入口，启用步对完整梯度做标准 batch DTV，屏蔽配额内最低负分，按保留数归一化；跳过步走普通 GRPO。
+- 对照配置：沿用 clean seed0/5/13/21/42、4×4 与 691 更新，pre/post 各 1319 题。比例 0.1 沿用最近偶数规则，16 条最多过滤 2 条。频率 2 选择第 1、3、5…步。日志使用 `dtv_filter_*`，checkpoint 识别过滤模式。提供在 Eric 单 worker 上以时间戳目录串行启动的命令。
+- 验证与待办：JAX 0.8.1 四设备 CPU 隔离 `dtv_flip_trainer_test.py` 31 项通过，含四设备 2/0/2 过滤、保留梯度数值、负分不足、路由、launcher 和 checkpoint 模式校验。Ruff E9/F、launcher 和队列 `bash -n`、五 seed 成功及失败停止模拟、`git diff --check` 通过。未提交推送、连接 Eric 或运行真实 TPU。

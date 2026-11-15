@@ -53,7 +53,8 @@ class Model(nnx.Module):
 
 
 def make_trainer(loo=False, scope="batch", generations=4, aux=True, ratio="1",
-                 batch_ratio=None, frequency=1, grad_acc_steps=1, random_seed=None):
+                 batch_ratio=None, frequency=1, grad_acc_steps=1, random_seed=None,
+                 filter_only=False):
 
   trainer = object.__new__(flip.DTVFlipTrainer)
   trainer.flip_numerator, trainer.flip_denominator = flip.ratio_terms(
@@ -63,6 +64,7 @@ def make_trainer(loo=False, scope="batch", generations=4, aux=True, ratio="1",
                           else "batch_nearest_even")
   trainer.frequency = frequency
   trainer.random_flip_seed = random_seed
+  trainer.filter_only = filter_only
   trainer._grad_acc_steps = grad_acc_steps
   trainer.scope, trainer.loo = scope, loo
   trainer.num_generations, trainer.decisions_path = generations, None
@@ -248,13 +250,17 @@ class DTVFlipTest(unittest.TestCase):
         "rl_trainer": SimpleNamespace(Trainer="baseline"),
         "logging": SimpleNamespace(info=lambda *a: None), "os": os,
     }
-    for enabled, flag, loo, random, expected in (
-        (False, "1", "0", "0", "baseline"), (True, "", "0", "0", "dtv"),
-        (True, "", "1", "0", "loo"), (True, "1", "0", "0", flip.DTVFlipTrainer),
-        (True, "1", "1", "0", flip.DTVFlipTrainer),
-        (True, "1", "0", "1", flip.DTVFlipTrainer)):
+    for enabled, flag, loo, random, filter_flag, expected in (
+        (False, "1", "0", "0", "0", "baseline"),
+        (True, "", "0", "0", "0", "dtv"),
+        (True, "", "1", "0", "0", "loo"),
+        (True, "1", "0", "0", "0", flip.DTVFlipTrainer),
+        (True, "1", "1", "0", "0", flip.DTVFlipTrainer),
+        (True, "1", "0", "1", "0", flip.DTVFlipTrainer),
+        (True, "0", "0", "0", "1", flip.DTVFlipTrainer)):
       env = {"TUNIX_DBC_VARIANT": "self_inf", "TUNIX_DBC_SELF_INF_FLIP": flag,
-             "TUNIX_DBC_SELF_INF_LOO": loo, "TUNIX_DTV_FLIP_RANDOM": random}
+             "TUNIX_DBC_SELF_INF_LOO": loo, "TUNIX_DTV_FLIP_RANDOM": random,
+             "TUNIX_DTV_FILTER": filter_flag}
       namespace = dict(names, actor_config=SimpleNamespace(use_dynamic_batch_curation=enabled))
       with mock.patch.dict(os.environ, env, clear=True):
         exec(compile(block, "cluster_selection", "exec"), namespace)
@@ -266,6 +272,7 @@ class DTVFlipTest(unittest.TestCase):
         self.assertEqual(namespace["actor_trainer_kwargs"]["loo"], loo == "1")
         self.assertEqual(namespace["actor_trainer_kwargs"]["random_flip_seed"],
                          0 if random == "1" else None)
+        self.assertEqual(namespace["actor_trainer_kwargs"]["filter_only"], filter_flag == "1")
         self.assertNotIn("min_keep_fraction", namespace["actor_trainer_kwargs"])
 
 
@@ -388,6 +395,13 @@ class DTVFlipTest(unittest.TestCase):
       self.assertEqual(lines[:2], ["1", "0"])
       self.assertIn("dtv-flip_random_batch_batchcap0p1_freq2_", lines[2])
       self.assertEqual(lines[4:7], ["0.1", "2", "1"])
+      result = subprocess.run(["bash", str(launcher), "filter", "batch"],
+          env=dict(env, TUNIX_DTV_FLIP_FREQUENCY="2"), capture_output=True)
+      self.assertEqual(result.returncode, 0, result.stderr)
+      lines = capture.read_text().splitlines()
+      self.assertEqual(lines[:2], ["0", "0"])
+      self.assertIn("dtv-filter_batch_batchcap0p1_freq2_", lines[2])
+      self.assertEqual(lines[4:7], ["0.1", "2", "0"])
       for variable, value in (("TUNIX_DTV_FLIP_BATCH_FRACTION", "-0.1"),
                               ("TUNIX_DTV_FLIP_FREQUENCY", "0"),
                               ("TUNIX_DTV_FLIP_FREQUENCY", "2147483648")):
@@ -520,6 +534,54 @@ class DTVFlipTest(unittest.TestCase):
         self.assertEqual(rows[-1]["frequency"], 2)
         self.assertAlmostEqual(rows[-1]["dtv_flip_cumulative_fraction"], sum(quotas) / 80)
         self.assertAlmostEqual(rows[-1]["dtv_flip_active_fraction"], sum(quotas) / 48)
+
+  @unittest.skipUnless(jax.local_device_count() >= 2, "requires multiple CPU devices")
+  def test_scheduled_filter_keeps_only_full_gradients_outside_lowest_negative_scores(self):
+    trainer = make_trainer(batch_ratio="0.1", frequency=2, filter_only=True)
+    trainer._train_steps = 0
+    trainer.rl_metrics_to_log = {}
+    trainer._buffered_train_metrics = SimpleNamespace(additional_metrics={})
+    trainer.custom_checkpoint_metadata_fn = lambda: {}
+    model = Model()
+    trainer.optimizer = nnx.Optimizer(model, optax.sgd(.1), wrt=nnx.Param)
+    trainer.initialize_budget_state(trainer.optimizer, {}, 0)
+    mesh = jax.sharding.Mesh(np.array(jax.local_devices()), ("data",))
+    sharding = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
+    # Positive policy gradients for all; only the full loss gives negatives.
+    kl = jnp.array([-5., -4., -3.] + [0.] * 13)
+    inputs = jax.device_put(dict(policy=jnp.ones(16) * 2, kl=kl), sharding)
+    weights = np.ones(16)
+    weights[:2] = 0
+    expected_weight = 2.
+    with tempfile.TemporaryDirectory() as directory:
+      trainer.decisions_path = str(Path(directory) / "filter.jsonl")
+      step = nnx.jit(trainer._train_step)
+      for index, count in enumerate((2, 0, 2)):
+        loss, aux = step(model, trainer.optimizer, inputs)
+        self.assertEqual(int(aux["dtv_filter_quota"]), count)
+        self.assertEqual(int(aux["dtv_filter_count"]), count)
+        self.assertEqual(int(aux["skipped_samples"]), count)
+        mask = weights if count else np.ones(16)
+        gradient = np.average(np.array(inputs["policy"] + kl), weights=mask)
+        np.testing.assert_array_equal(aux["dtv_filter_weights"], mask)
+        np.testing.assert_allclose(loss, expected_weight * gradient, atol=1e-6)
+        expected_weight -= .1 * gradient
+        np.testing.assert_allclose(model.weight[...], expected_weight, atol=1e-6)
+        trainer._post_process_train_step(aux)
+        trainer._train_steps = index + 1
+      positive = jax.device_put(dict(policy=jnp.ones(16), kl=jnp.zeros(16)), sharding)
+      step(model, trainer.optimizer, positive)
+      _, aux = step(model, trainer.optimizer, positive)
+      self.assertEqual(int(aux["dtv_filter_quota"]), 2)
+      self.assertEqual(int(aux["dtv_filter_count"]), 0)
+      rows = [json.loads(line) for line in Path(trainer.decisions_path).read_text().splitlines()]
+    self.assertEqual([row["filter_enabled"] for row in rows], [True, False, True])
+    self.assertTrue(all(row["method"] == "dtv-filter" for row in rows))
+    self.assertAlmostEqual(rows[-1]["dtv_filter_cumulative_fraction"], 4 / 48)
+    flip_trainer = make_trainer(batch_ratio="0.1", frequency=2)
+    with self.assertRaisesRegex(ValueError, "configuration differs"):
+      flip_trainer.initialize_budget_state(trainer.optimizer,
+                                          trainer.custom_checkpoint_metadata(), 5)
 
   @unittest.skipUnless(jax.local_device_count() >= 2, "requires multiple CPU devices")
   def test_frequency_uses_optimizer_updates_under_sharded_accumulation(self):

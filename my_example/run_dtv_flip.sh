@@ -3,17 +3,19 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# Usage: run_dtv_flip.sh [dtv|dtv-loo|random] [batch|group] [existing GRPO flags...]
+# Usage: run_dtv_flip.sh [dtv|dtv-loo|random|filter] [batch|group] [existing GRPO flags...]
 SCORE="${1:-dtv}"
 if [ "$#" -gt 0 ]; then shift; fi
 SCOPE="${1:-batch}"
 if [ "$#" -gt 0 ]; then shift; fi
 RANDOM_FLIP=0
+FILTER=0
 case "$SCORE" in
   dtv) LOO=0 ;;
   dtv-loo) LOO=1 ;;
   random) LOO=0; RANDOM_FLIP=1 ;;
-  *) echo "error: score must be dtv, dtv-loo or random" >&2; exit 2 ;;
+  filter) LOO=0; FILTER=1 ;;
+  *) echo "error: method must be dtv, dtv-loo, random or filter" >&2; exit 2 ;;
 esac
 case "$SCOPE" in
   batch|group) ;;
@@ -29,9 +31,9 @@ done
 
 MAX_FLIP_FRACTION="${TUNIX_DTV_FLIP_MAX_FRACTION:-0.1}"
 BATCH_FLIP_FRACTION="${TUNIX_DTV_FLIP_BATCH_FRACTION:-}"
-if [ "$RANDOM_FLIP" = 1 ]; then
+if [ "$RANDOM_FLIP" = 1 ] || [ "$FILTER" = 1 ]; then
   if [ "$SCOPE" != batch ]; then
-    echo "error: random flip requires batch scope" >&2
+    echo "error: $SCORE requires batch scope" >&2
     exit 2
   fi
   BATCH_FLIP_FRACTION="${BATCH_FLIP_FRACTION:-0.1}"
@@ -59,6 +61,9 @@ fi
 
 RUN_TS="$(date +%Y%m%d_%H%M%S)_$$"
 LABEL="dtv-flip_${SCORE}_${SCOPE}_${QUOTA_SLUG}_${RUN_TS}"
+if [ "$FILTER" = 1 ]; then
+  LABEL="dtv-filter_${SCOPE}_${QUOTA_SLUG}_${RUN_TS}"
+fi
 METRICS_LOG_DIR="/tmp/content/tmp/tensorboard/${LABEL}"
 CHECKPOINT_ROOT="/tmp/content/ckpts_${LABEL}"
 RESULTS_DIR="${TUNIX_MY_RESULT_DIR:-${ROOT_DIR}/my_example/my result}"
@@ -111,7 +116,8 @@ TUNIX_DTV_FLIP_MAX_FRACTION="$MAX_FLIP_FRACTION" \
 TUNIX_DTV_FLIP_BATCH_FRACTION="$BATCH_FLIP_FRACTION" \
 TUNIX_DTV_FLIP_FREQUENCY="$FREQUENCY" \
 TUNIX_DTV_FLIP_RANDOM="$RANDOM_FLIP" \
-TUNIX_DBC_SELF_INF_FLIP=1 \
+TUNIX_DTV_FILTER="$FILTER" \
+TUNIX_DBC_SELF_INF_FLIP="$((1 - FILTER))" \
 TUNIX_DBC_SELF_INF_LOO="$LOO" \
 TUNIX_DTV_FLIP_DECISIONS_PATH="${RESULTS_DIR}/${LABEL}__decisions.jsonl" \
 ./my_example/run_grpo_gemma.sh \

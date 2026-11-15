@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Flip full completion gradients selected by alignment or random sampling."""
+"""Edit full completion gradients on scheduled actor updates."""
 
 from __future__ import annotations
 
@@ -56,6 +56,7 @@ def configuration_from_environment(environ):
       frequency=flip_frequency(environ.get("TUNIX_DTV_FLIP_FREQUENCY", "1")),
       random_flip_seed=(int(environ.get("TUNIX_EXPERIMENT_SEED") or "0")
                         if enabled("TUNIX_DTV_FLIP_RANDOM") else None),
+      filter_only=enabled("TUNIX_DTV_FILTER"),
   )
 
 
@@ -101,6 +102,18 @@ def signed_mean(grads, weights):
     shape = (-1,) + (1,) * (leaf.ndim - 1)
     return jnp.mean(leaf * weights.reshape(shape), axis=0)
   return jax.tree_util.tree_map(reduce, grads)
+
+
+def _kept_mean(values, weights):
+  """Use the Self-Inf filter reduction over retained completions."""
+  kept = weights > 0
+  denominator = jnp.maximum(jnp.sum(kept), 1)
+
+  def reduce(value):
+    shape = (-1,) + (1,) * (value.ndim - 1)
+    return jnp.sum(value * kept.reshape(shape), axis=0) / denominator
+
+  return jax.tree.map(reduce, values)
 
 
 def _reject_nonfinite(scores):
@@ -173,11 +186,16 @@ class DTVFlipTrainer(rl_trainer.Trainer):
   def __init__(self, *args, scope="batch", num_generations=None,
                loo=False, decisions_path=None, max_flip_fraction="0.1",
                batch_flip_fraction=None, frequency=1, random_flip_seed=None,
-               **kwargs):
+               filter_only=False, **kwargs):
     if scope not in ("batch", "group"):
       raise ValueError(f"Invalid dtv-flip scope: {scope!r}")
     if scope == "group" and int(num_generations or 0) <= int(loo):
       raise ValueError("Insufficient num_generations for dtv-flip group scope.")
+    if filter_only:
+      if scope != "batch" or loo or random_flip_seed is not None:
+        raise ValueError("Scheduled filtering requires batch DTV scoring.")
+      if batch_flip_fraction is None:
+        batch_flip_fraction = "0.1"
     if random_flip_seed is not None:
       if scope != "batch" or loo:
         raise ValueError("Random flip requires batch scope and no LOO scoring.")
@@ -192,6 +210,7 @@ class DTVFlipTrainer(rl_trainer.Trainer):
     self.flip_numerator, self.flip_denominator = ratio_terms(fraction)
     self.frequency = flip_frequency(frequency)
     self.random_flip_seed = random_flip_seed
+    self.filter_only = filter_only
     self._random_flip_loss = None
     super().__init__(*args, **kwargs)
     self._grad_acc_steps = self.config.get_with_default("gradient_accumulation_steps", 1)
@@ -219,6 +238,8 @@ class DTVFlipTrainer(rl_trainer.Trainer):
     )
     if self.random_flip_seed is not None:
       configuration.update(version=3, random_flip_seed=self.random_flip_seed)
+    if self.filter_only:
+      configuration.update(version=4, filter_only=True)
     return configuration
 
   def initialize_budget_state(self, optimizer, metadata, restored_step):
@@ -295,7 +316,7 @@ class DTVFlipTrainer(rl_trainer.Trainer):
     remainder = budget.remainder[...]
     iter_step = optimizer.step[...] + self._initial_iter_step
 
-    def flip_step(model, inputs):
+    def alignment_step(model, inputs):
       values, grads = jax.vmap(grad_fn, in_axes=(None, 0))(model, inputs)
       losses, aux = values if self._has_aux else (values, None)
       scores = alignment_scores(
@@ -314,11 +335,16 @@ class DTVFlipTrainer(rl_trainer.Trainer):
         )
       weights = jax.lax.stop_gradient(weights)
       raw_loss = jnp.mean(losses)
-      aux = jax.tree.map(lambda x: jnp.mean(x, axis=0), aux)
+      if self.filter_only:
+        weights = jnp.where(weights < 0, 0.0, 1.0)
+        direction, loss, aux = _kept_mean((grads, losses, aux), weights)
+      else:
+        direction = signed_mean(grads, weights)
+        loss = jnp.mean(losses * weights)
+        aux = jax.tree.map(lambda x: jnp.mean(x, axis=0), aux)
       if self.frequency != 1:
         scores = scores.astype(jnp.float32)
-      return (signed_mean(grads, weights), jnp.mean(losses * weights), aux,
-              raw_loss, scores, weights, quota, next_remainder)
+      return direction, loss, aux, raw_loss, scores, weights, quota, next_remainder
 
     def ordinary_step(model, inputs):
       values, grads = grad_fn(model, inputs)
@@ -350,7 +376,7 @@ class DTVFlipTrainer(rl_trainer.Trainer):
 
     if self.random_flip_seed is not None and self._random_flip_loss is None:
       raise ValueError("Random flip requires the GRPO loss with completion signs.")
-    active_step = flip_step if self.random_flip_seed is None else random_step
+    active_step = alignment_step if self.random_flip_seed is None else random_step
     if self.frequency == 1:
       enabled = jnp.asarray(True)
       result = active_step(model, inputs)
@@ -361,61 +387,66 @@ class DTVFlipTrainer(rl_trainer.Trainer):
     grads, loss, aux, raw_loss, scores, weights, quota, remainder = result
     optimizer.update(model, grads)
 
-    flip_count = jnp.sum(weights < 0).astype(jnp.int32)
+    edited = weights == 0 if self.filter_only else weights < 0
+    count = jnp.sum(edited).astype(jnp.int32)
     budget.total_seen[...] += batch_size
     budget.seen[...] += jnp.where(enabled, batch_size, 0)
-    budget.flipped[...] += flip_count
+    budget.flipped[...] += count
     budget.remainder[...] = remainder
     if isinstance(aux, dict):
-      aux.update({
-          "skipped_samples": jnp.asarray(0.0),
-          "self_inf_kept_fraction": jnp.asarray(1.0),
-          "dtv_flip_enabled": enabled.astype(jnp.int32),
-          "dtv_flip_count": flip_count,
-          "dtv_flip_fraction": jnp.mean(weights < 0),
-          "dtv_flip_quota": quota,
-          "dtv_flip_seen": budget.seen[...],
-          "dtv_flip_total_seen": budget.total_seen[...],
-          "dtv_flip_total": budget.flipped[...],
-          "dtv_flip_active_fraction": budget.flipped[...] / jnp.maximum(budget.seen[...], 1),
-          "dtv_flip_cumulative_fraction": budget.flipped[...] / budget.total_seen[...],
-          "dtv_flip_raw_loss": raw_loss,
-      })
+      removed = count if self.filter_only else jnp.asarray(0.0)
+      aux.update(skipped_samples=removed, self_inf_kept_fraction=1 - removed / batch_size)
+      metrics = {
+          "enabled": enabled.astype(jnp.int32),
+          "count": count,
+          "fraction": jnp.mean(edited),
+          "quota": quota,
+          "seen": budget.seen[...],
+          "total_seen": budget.total_seen[...],
+          "total": budget.flipped[...],
+          "active_fraction": budget.flipped[...] / jnp.maximum(budget.seen[...], 1),
+          "cumulative_fraction": budget.flipped[...] / budget.total_seen[...],
+          "raw_loss": raw_loss,
+      }
       if scores is not None:
-        aux.update({
-            "self_inf_dot_mean": jnp.mean(scores),
-            "self_inf_dot_std": jnp.std(scores),
-            "dtv_flip_negative_count": jnp.sum(scores < 0),
-            "dtv_flip_negative_fraction": jnp.mean(scores < 0),
-        })
+        aux.update(self_inf_dot_mean=jnp.mean(scores), self_inf_dot_std=jnp.std(scores))
+        metrics.update(negative_count=jnp.sum(scores < 0),
+                       negative_fraction=jnp.mean(scores < 0))
+      prefix = "dtv_filter" if self.filter_only else "dtv_flip"
+      aux.update({f"{prefix}_{key}": value for key, value in metrics.items()})
       if self.decisions_path:
-        aux["dtv_flip_scores"] = scores
-        aux["dtv_flip_weights"] = weights
+        aux[f"{prefix}_scores"] = scores
+        aux[f"{prefix}_weights"] = weights
     return loss, aux
 
   def _post_process_train_step(self, aux: Any) -> None:
     if isinstance(aux, dict):
-      enabled = self.frequency == 1 or bool(aux["dtv_flip_enabled"])
-      if self.decisions_path and "dtv_flip_weights" in aux:
-        scores = aux.pop("dtv_flip_scores")
-        weights = aux.pop("dtv_flip_weights")
+      prefix = "dtv_filter" if self.filter_only else "dtv_flip"
+      enabled = self.frequency == 1 or bool(aux[f"{prefix}_enabled"])
+      if self.decisions_path and f"{prefix}_weights" in aux:
+        scores = aux.pop(f"{prefix}_scores")
+        weights = aux.pop(f"{prefix}_weights")
+        method = "dtv-flip" if scores is not None else "random-flip"
+        if self.filter_only:
+          method = "dtv-filter"
         record = {
-            "method": "dtv-flip" if scores is not None else "random-flip",
+            "method": method,
             "score": ("dtv-loo" if self.loo else "dtv") if scores is not None else "random",
             "scope": self.scope, "score_objective": "total" if scores is not None else None,
-            "flip_application": "full", "num_generations": self.num_generations,
+            ("filter_application" if self.filter_only else "flip_application"): "full",
+            "num_generations": self.num_generations,
             "train_step": int(self._train_steps) + 1,
             "quota_scope": "batch", "quota_policy": self.quota_policy,
-            "frequency": self.frequency, "flip_enabled": enabled,
+            "frequency": self.frequency,
+            ("filter_enabled" if self.filter_only else "flip_enabled"): enabled,
             "batch_completion_count": int(weights.shape[0]),
             "configured_fraction": self.flip_numerator / self.flip_denominator,
-            **{key: np.asarray(aux[key]).item() for key in (
-                "dtv_flip_count", "dtv_flip_fraction", "dtv_flip_quota",
-                "dtv_flip_seen", "dtv_flip_total_seen", "dtv_flip_total",
-                "dtv_flip_active_fraction", "dtv_flip_cumulative_fraction",
+            **{f"{prefix}_{key}": np.asarray(aux[f"{prefix}_{key}"]).item() for key in (
+                "count", "fraction", "quota", "seen", "total_seen", "total",
+                "active_fraction", "cumulative_fraction",
             )},
-            "dtv_flip_negative_count": (
-                int(aux["dtv_flip_negative_count"]) if enabled and scores is not None else None
+            f"{prefix}_negative_count": (
+                int(aux[f"{prefix}_negative_count"]) if enabled and scores is not None else None
             ),
             "scores": np.asarray(scores).tolist() if enabled and scores is not None else None,
             "weights": np.asarray(weights).tolist() if enabled else None,
@@ -428,14 +459,13 @@ class DTVFlipTrainer(rl_trainer.Trainer):
         with open(self.decisions_path, "a", encoding="utf-8") as output:
           output.write(json.dumps(record, allow_nan=False) + "\n")
       if not enabled and self.random_flip_seed is None:
-        for key in ("self_inf_dot_mean", "self_inf_dot_std", "dtv_flip_negative_count",
-                    "dtv_flip_negative_fraction"):
+        for key in ("self_inf_dot_mean", "self_inf_dot_std", f"{prefix}_negative_count",
+                    f"{prefix}_negative_fraction"):
           aux.pop(key)
       for key in (
-          "dtv_flip_enabled", "dtv_flip_count", "dtv_flip_fraction", "dtv_flip_raw_loss",
-          "dtv_flip_negative_count", "dtv_flip_negative_fraction", "dtv_flip_quota",
-          "dtv_flip_seen", "dtv_flip_total_seen", "dtv_flip_total",
-          "dtv_flip_active_fraction", "dtv_flip_cumulative_fraction",
+          "enabled", "count", "fraction", "raw_loss", "negative_count",
+          "negative_fraction", "quota", "seen", "total_seen", "total",
+          "active_fraction", "cumulative_fraction",
       ):
-        self.rl_metrics_to_log.setdefault(key, np.mean)
+        self.rl_metrics_to_log.setdefault(f"{prefix}_{key}", np.mean)
     super()._post_process_train_step(aux)
