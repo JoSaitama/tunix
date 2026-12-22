@@ -13989,3 +13989,135 @@ This file tracks engineering changes made in this repository.
 - 改动范围与文件：`my_example/run_dtv_flip.sh`、`tunix/rl/dtv_flip_trainer.py`、`tunix/rl/rl_cluster.py`、`tests/rl/dtv_flip_trainer_test.py`、`docs/dtv_flip.md`、`develop.md`。旧 Self-Inf filter 每步过滤负分，没有固定配额或频次。新增 `filter batch` 入口，启用步对完整梯度做标准 batch DTV，屏蔽配额内最低负分，按保留数归一化；跳过步走普通 GRPO。
 - 对照配置：沿用 clean seed0/5/13/21/42、4×4 与 691 更新，pre/post 各 1319 题。比例 0.1 沿用最近偶数规则，16 条最多过滤 2 条。频率 2 选择第 1、3、5…步。日志使用 `dtv_filter_*`，checkpoint 识别过滤模式。提供在 Eric 单 worker 上以时间戳目录串行启动的命令。
 - 验证与待办：JAX 0.8.1 四设备 CPU 隔离 `dtv_flip_trainer_test.py` 31 项通过，含四设备 2/0/2 过滤、保留梯度数值、负分不足、路由、launcher 和 checkpoint 模式校验。Ruff E9/F、launcher 和队列 `bash -n`、五 seed 成功及失败停止模拟、`git diff --check` 通过。未提交推送、连接 Eric 或运行真实 TPU。
+
+## 2026-11-15 — 准备 clean GSM8K 每步定额 DTV filter 五 seed 队列
+
+- 改动范围与文件：无代码改动，仅更新 `develop.md`。沿用 Eric 单 worker、clean GSM8K 与固定 batch 配额 0.1，用 `frequency=1` 每次 actor 更新启用。按 DTV 分数由低到高最多过滤 2/16 条负分 completion。顺序运行 0/5/13/21/42，输出使用独立 `freq1` 上海时间戳目录。
+- 验证与待办：核对已提交 `37af0d4` 的 launcher 与 trainer；外层及后台命令 `bash -n`，模拟五 seed、参数传递和 seed13 失败即停，`git diff --check` 通过。待 Eric 空闲后手动启动。
+
+## 2026-11-15 — 在 ziao2 双 worker 并行准备每步 DTV filter seed21/42
+
+- 改动范围与文件：无代码改动，仅更新 `develop.md`。从 `node-v5p-16-ziao2`（`us-central1-a`）worker0 快进到已提交分支，归档运行源码及提交号，经 gcloud 内网 SCP 暂存到 worker1。校验包 SHA256，rsync 备份覆盖文件并校验安装，保留各 worker 的环境、数据和日志。
+- 启动：worker0 seed21、worker1 seed42，各单进程四本地 TPU，clean GSM8K、`filter batch`、k=0.1、frequency=1。沿用 4×4、691 更新、pre/post 各 1319 题，输出上海时间戳目录。
+- 验证与待办：核对 Google Cloud SCP/SSH 参数及归档路径，外层、远端安装和后台启动片段 `bash -n`，`git diff --check` 通过。实际 SSH、文件权限、同步与 TPU 启动由服务器执行。
+
+## 2026-11-17 — 排查同 seed 的跨服务器 GRPO 结果分歧
+
+- 改动范围与文件：无代码改动，仅更新 `develop.md`。核对 GSM8K 的 seed 仅直接注入数据 shuffle 和 rollout，模型下载未显式固定 Hugging Face revision，LoRA 调用未显式传实验 RNG。Qwix 官方实现的缺省路径可使用固定 RNG，因此不能据此认定 LoRA 随机。launcher 加载的本地 .env、checkpoint 恢复、实际导入源码与设备/依赖配置均需按 run 核对。
+- 诊断：先检查 pre/post 指标、完成步数、restore 与实际过滤配置，再比较早期 rollout、reward、KL、输出长度和 DTV 分数/权重。JAX/XLA 数值差异可改变采样及近零 score 的符号，在线 rollout 可放大早期差异；无两份运行材料时无法确认具体根因。
+- 验证与待办：静态核对 seeding、模型、评测、过滤与 checkpoint 入口，并比对 JAX 和 Qwix 官方文档，`git diff --check -- develop.md` 通过。未读取或重跑服务器训练。
+
+## 2026-11-16 — 复核 GSM8K DTV 与 Grad-norm 50% 的配对显著性
+
+- 改动范围与文件：无代码改动，仅更新 `develop.md`。使用历史 Grad-norm 50% 五 seed 评估表、Clean DTV 评估表，以及 `gs://node-v5-jason/GRPO_GSM8K/saved_mismatch20/logs/` 下五个 DTV 评估 JSON，按 seed 0/5/13/21/42 配对；每次评估 1,319 题。
+- 验证：只读 `gcloud storage cat` 核对 Mismatch-20% 的 post-train 记录，离线 Python 使用配对差值与 df=4 的 t 分布复算。Clean exact：DTV − Grad-norm −1.0917 pp，p=0.27451349，与 rebuttal 记录的 0.275 一致；Mismatch-20% exact：+1.9409 pp，p=0.38196816，95% CI [−3.5501, +7.4318] pp。Partial 的 p 值分别为 0.48783963 与 0.41346665。`git diff --check -- develop.md` 通过。
+- 风险/待办：没有证据支持两条件下的单独方法差异达到双侧 0.05 显著性；均值排名反转本身也不构成对方法与污染条件交互效应的检验。未运行训练或修改远端数据。
+
+## 2026-11-17 — 核对 GSM8K global/eval/rewards/sum 曲线口径
+
+- 改动范围与文件：无代码改动，仅更新 `develop.md`。图来自训练循环的周期性 validation reward。默认把 TFDS train 的 3072 条按四题分 batch，691 批用于训练，余下 77 批（308 题）用于训练内评估，每题生成四条。纵轴是各条 completion 的 reward 分量求和后再跨 completion 求均值。完整 1319 题是独立 pre/post test accuracy，另存 eval JSON。
+- 验证与待办：只读核对 launcher、`main.py` 数据切分和 `rl_learner.py` eval/聚合。672 是默认 32 步间隔下 691 以内最后的评估步，仅凭曲线末步不能确认是否训练完成。`git diff --check -- develop.md` 通过。
+
+## 2026-11-17 — 检查跨 v5p 主机 seed21 第 126 步 loss 分歧
+
+- 改动范围与文件：无代码改动，仅更新 `develop.md`。用户提供的 v5p-8 与 v5p-16 单 worker 启动摘要一致。提供只读检查命令，输出当前环境版本、run 启动及恢复信息、早期与 112–142 步的 TensorBoard 和 DTV 过滤决策。Actor 更新步与 rollout global step 分开打印。检查过滤前后 loss、KL、reward、completion 长度、过滤数与非有限数。
+- 验证与待办：核对原 TensorBoard exporter、logger、决策字段与 Grain 官方 profiling 文档。合成数据验证第 126 步输出、缺失 tag 与非有限数定位，shell 及 Python 语法、`git diff --check -- develop.md` 通过。未读取两台服务器上的实际指标，根因待比较。
+
+## 2026-11-17 — 对齐 v5p-8 与 v5p-16 的 seed21 训练日志
+
+- 改动范围与文件：无代码改动，仅更新 `develop.md`。读取两份用户附件。模型 snapshot、mesh (4,1)、训练前 623/1319 和配置摘要吻合。v5p-8 的 Flax/Optax 为 0.12.6/0.2.8，v5p-16 单 worker 为 0.12.5/0.2.6。已记录的 actor 指标从第 3 步、rollout 指标从 global step 2 出现差异。
+- 峰值：v5p-16 的 actor 第 127 步过滤前 loss 2.6634319、过滤后 3.0427449、保留样本平均 KL 38；beta 0.08 时 KL 项约 3.04。第 128 步 loss/KL 回落至 0.022808131/0.012695312，global eval step 128 reward 为 1.875。可见窗口支持一次 KL 峰值，附件无最终 post-train，无法判定整轮 collapse。软件版本与主机差异需受控比对。
+- 验证与待办：Python 按 actor/global 步号分别对齐，复算峰值、配额和 KL 贡献；核对 GRPO KL 与过滤后保留均值，`git diff --check -- develop.md` 通过。未执行远端训练。
+
+## 2026-11-17 — 设计同主机交叉环境复现与 KL 尖峰诊断
+
+- 改动范围与文件：无代码改动，仅更新 `develop.md`。在 v5p-16 单 worker 的独立 venv 重建 v5p-8 依赖，先对照同主机原环境与重建环境的 clean seed21 前 8 步。保留 691 步调度、数据切分、过滤和 rollout，记录首批输入与 LoRA 初始状态、前两次更新及第三批生成 token。当前现有 audit launcher 是 group/policy 路径，不能直接代替定额 batch/full DTV filter。
+- 后续：若早期轨迹随环境变化，则在兼容依赖下拆查 Flax 与 Optax；若同环境跨主机仍分叉，再核对 runtime、设备布局与 XLA。复现特定尖峰时观察 120–135 步的逐 completion KL 与最大有效 token log-ratio，并结合训练后评测判定是否持续。
+- 验证与待办：核对 launcher、warmup 依赖 max_steps、KL 估计器和现有审计入口，参考 Python venv 与 pip freeze 官方文档，`git diff --check -- develop.md` 通过。未实施 probe、迁移环境或启动训练。
+
+## 2026-11-17 — 准备 v5p-8 环境包与 v5p-16 worker1 独立实验目录
+
+- 改动范围与文件：无代码改动，仅更新 `develop.md`。从 v5p-8 的实际 venv 导出依赖版本并打包可离线安装的 wheels。排除本地 Tunix 安装，由 v5p-16 worker0 另打包已提交的启动源码及 commit。通过 TPU VM SCP 传到 worker1 后，在全新目录解包并用同 Python 版本重建 venv。保留目标已有数据与凭据路径。
+- 验证与待办：核对 pip wheel 与离线安装新 venv 方式；三段命令 `bash -n`、代码归档路径及 `git diff --check` 通过。预检归档 SHA256、Python 版本和架构、包版本差异、pip check 和 CPU 导入。未实际下载 wheels、传输或启动 TPU。worker1 对照应固定同一代码和数据，分别使用原环境与新环境。
+
+## 2026-11-17 — 排查 worker1 环境恢复提前退出
+
+- 改动范围与文件：无代码改动，仅更新 `develop.md`。复用 worker1 的两个归档和 SHA256 文件，提前检查可读性和校验和，逐个输出可用解释器及签名。用环境包里的 pip wheel 启动离线安装，并校验已安装依赖的版本。
+- 验证与待办：本地 `bash -n` 通过。用合成归档验证 SHA 校验、离线安装、版本一致、CPU 导入检查入口和解释器签名不匹配时的退出提示。`git diff --check -- develop.md` 通过。旧命令的具体退出点仍待 worker1 输出确认，真实 wheelhouse 和 TPU 运行尚未验证。
+
+- 权限跟进：无代码改动，仅更新 `develop.md`。worker1 的安装输出确认当前服务账号无法读取 Jason 所有的 0711 环境归档。提供仅针对两个归档及各自校验文件的 `sudo chown` 和 `chmod 600`，由当前账号重跑安装。四文件命令本地 `bash -n` 通过，远端 sudo 和安装结果待验证。
+
+- Python 版本跟进：无代码改动，仅更新 `develop.md`。worker1 已通过文件读取和 SHA 校验，现有系统 Python 为 3.11.13 和 3.10.12，归档要求 3.11.15。核对 Astral 20260807 release 的 Linux x86_64 GNU 3.11.15 预编译包及 SHA256。提供在当前用户目录下载、校验和解压的命令，通过 `DTV_BASE_PYTHON` 复用原安装脚本。命令本地 `bash -n` 通过；远端下载、导入和训练待验证。
+
+- 安装完成跟进：无代码改动，仅更新 `develop.md`。worker1 回传 `SETUP PASS`，确认新环境通过包版本、依赖和 CPU 导入检查，JAX/Flax/Optax 分别为 0.8.1/0.12.6/0.2.8，源码归档记录为 `37af0d4`。另段系统 Python 不匹配日志对应未提供独立解释器的安装路径。下一步用新 venv 检查训练/测试目录权限和 TPU 单进程四本地设备。命令本地 `bash -n` 与 `git diff --check -- develop.md` 通过，TPU 和 seed21 训练尚未验证。
+
+- TPU 预检跟进：无代码改动，仅更新 `develop.md`。附件记录独立环境的 TPU 预检通过，backend 为 TPU，拓扑为 (1, 4, 4)。随后 `ll` 是原 repo，显示另一套候选 venv `.venv_jax081_1117`。给出使用两套解释器绝对路径读取版本的命令，待核对候选环境版本。命令本地 `bash -n` 与 `git diff --check -- develop.md` 通过，未开始训练。
+
+## 2026-11-17 — 将 worker1 重建环境迁入原仓库
+
+- 改动范围与文件：无代码改动，仅更新 `develop.md`。在原仓库 `.venv_jax081` 的最终路径创建 venv，复用现有 3.11.15 和离线 wheels，避免启动脚本中的解释器路径过期。若目标已存在则停止。核对版本清单、依赖和 CPU 导入后再清理旧副本。
+- 验证与待办：核对 Python 3.11 venv 官方迁移说明。命令通过本地 `bash -n`，用模拟 wheelhouse 验证离线安装、版本清单、激活路径及目标已存在时停止，`git diff --check -- develop.md` 通过。待 worker1 执行。
+
+## 2026-11-17 — 排查 worker1 定额 DTV filter 启动失败
+
+- 改动范围与文件：无代码改动，仅更新 `develop.md`。原命令可能在日志建立前因 launcher 校验或 venv 路径静默退出。给出 worker1 后台命令，优先使用仓库 `.venv_jax081` 并核对版本，该路径不可执行时回退至已通过 TPU 预检的独立 venv。使用 worker0 的 `37af0d4` 归档源码，沿用 clean GSM8K seed21、单进程四芯片、0.1 定额和 frequency=1。将预检和训练写入同一 nohup 日志。
+- 验证与待办：核对归档 launcher 参数。外层及后台脚本通过语法检查，模拟路径回退、两个解释器缺失时的日志和退出码，以及 seed21 与过滤参数传递。`git diff --check -- develop.md` 通过。原启动失败原因及真实训练仍待 worker1 日志确认。
+
+- 启动成功跟进：无代码改动，仅更新 `develop.md`。用户确认新命令启动成功。提供只读命令复查旧仓库的 filter 入口与两个 Python 路径，核对新日志是否启用了独立 venv 及实际源码。语法和 `git diff --check -- develop.md` 通过。旧命令的精确失败位置仍取决于当时输出或当前复查结果，训练完成状态未验证。
+
+- 运行环境确认：无代码改动，仅更新 `develop.md`。用户提供的 run 日志显示 Qwix 和 Google 包从原仓库下的 `.venv_jax081/lib/python3.11/site-packages` 加载，Python 为 3.11.15，模型已加载并使用 (4, 1) mesh。结合启动脚本进入模型加载前的版本断言，可确认使用迁移后的 v5p-8 环境。日志摘录尚无 actor 更新或最终评测，训练状态待运行日志确认。
+
+## 2026-11-17 — 对齐迁移环境后 seed21 的早期 actor 指标
+
+- 改动范围与文件：无代码改动，仅更新 `develop.md`。读取迁移后 v5p-16 worker1 的 tqdm 摘录和旧两份 TensorBoard 导出。按 37af0d4 的指标实现将历史逐步 loss 转为累计均值并取三位小数。新 run 前 8 步全部匹配旧 v5p-8，第 3–8 步均与旧 v5p-16 worker0 不同。新摘录可确认完成至第 23 步。旧 v5p-16 的第 127 步 loss/KL 为 3.0427449/38，v5p-8 为 -0.019452624/0.018188477。
+- 验证与待办：标准库复算并断言两组比较，核对 37af0d4 的进度条与指标聚合，`git diff --check -- develop.md` 通过。早期匹配证据支持软件环境带来的差异，原异常在 worker0、新 run 在 worker1，需同一 worker 对照才能单独归因。待新 run 取得 120–135 步的逐步 KL 和 loss。
+
+## 2026-11-17 — 核对 GSM8K 软件依赖影响与审稿回复依据
+
+- 改动范围与文件：无代码改动，仅更新 `develop.md`。从原始日志核对已记录的版本、rollout 和 DTV 决策。历史 run 在 rollout global step 2 的 reward 和长度分开，actor 第 3 步过滤条数同为 2，过滤索引分别为 1,2 和 2,3。核对 37af0d4 的 rollout PRNG、top-k/top-p sampling、NNX LoRA/autodiff、DTV 负分排序、AdamW 和指数 KL 估计器。
+- 验证与待办：对照 Flax 0.12.6 release、Optax 0.2.6 与 0.2.8 的 AdamW 源码和 JAX 数值兼容性文档。两版 AdamW alias 的三项更新链相同，新版支持 weight-decay schedule；当前 GSM8K 使用标量 weight decay。当前日志支持 online rollout 与过滤决策发生分歧，以及重建依赖后早期 loss 匹配，单包和首个分歧张量待查。提供审稿英文表述与固定输入的阶段定位方案，未启动新实验。`git diff --check -- develop.md` 通过。
+
+## 2026-11-17 — 同步 ziao1 worker1 的 seed21 run 到 worker0
+
+- 改动范围与文件：无代码改动，仅更新 `develop.md`。提供从 `node-v5p-16-ziao1` worker1 使用 TPU VM SCP 内网递归复制指定 run 到 worker0 同级 logs 的命令，并在 worker0 输出主机名和目录占用。
+- 验证与待办：核对 Google Cloud CLI 的 `--worker`、`--internal-ip`、`--recurse`，命令通过本地 `bash -n` 与 `git diff --check -- develop.md`。实际传输与目标写权限待远端执行。
+
+- 权限跟进：无代码改动，仅更新 `develop.md`。SCP 已连上 worker0，创建目标 run 目录时被拒绝。给出在 worker0 端用 `sudo install -d` 只为本次 run 建立可写目录，再从 `run/.` 直接递归复制内容。核对本地 gcloud 路径实参保留逻辑，使用 OpenSSH 本地 SFTP 模拟上级目录不可写场景，确认隐藏文件和嵌套内容进入现有 run 目录。命令通过 `bash -n` 与 `git diff --check -- develop.md`，实际远端 sudo 和复制待验证。
+
+## 2026-11-17 — 汇总 Seed21 两条完整 GSM8K 训练
+
+- 改动范围与文件：无代码改动，仓库仅更新 `develop.md`。读取同级 `Seed21` 两条历史 run 的 nohup、DTV 决策、跳过计数及评测导出，与早期 TensorBoard 摘录对齐。两条均完成 691 更新，测试 623/1319 起点一致，最终 v5p-8 为 754/1319、v5p-16 worker0 为 128/1319。迁移环境的 worker1 run 未在该目录。
+- 时间线：rollout global step 2 首次可见分歧，actor 第 3 步首次分歧 DTV 分数与 mask，第 5 步过滤数量首次不同。第 127 步 KL=38 而下一步回落；验证 reward 第 160 步见顶，第 192 起持续下滑，第 288 跌破初始值，至第 672 未恢复为正。全程实际过滤 843/11056 与 669/11056，最终累计均值 KL 分别约 0.056 与 0.282。
+- 验证与待办：逐条断言 691 条决策、配额和过滤数，并与导出 CSV 逐步交叉验证；用 stdout 复核完整评测与累计指标。生成工作区外 `seed21_validation_reward.png`，逐点核对两组 22 个 CSV 数据点，渲染后目视检查。`git diff --check -- develop.md` 通过。完整逐步 TensorBoard、token 轨迹、迁移环境的最终结果未在 Seed21 目录，单包归因仍未验证。
+
+## 2026-11-23 — 核查 GSM8K Tunix 的官方代码基线
+
+- 改动范围与文件：无代码改动，仅更新 `develop.md`。检查本地完整 Git 历史、远端引用、版本声明和自定义分支起点。
+- 结论：当前 `for_GRPO_8kBaseline` 与 `origin/main` 的共同祖先为 `c948ebe21c2edb2fcc4d152e1bd7192011229001`，官方作者 Zachary Garrett，提交时间 2025-12-22，消息 `Code update`。首个自定义提交 `486ee09bc57549a26de6004e967031b5f2fd2f76`（2026-01-07，Add GRPO example and dynamic batch curation）的唯一父提交即该共同祖先。该官方基点及当前 `pyproject.toml` 均声明 `google-tunix` 0.1.6，二者该文件无差异；准确引用应给出官方 commit，而非声称从已核验的 v0.1.6 release tag 克隆。原实验 `6fba11c` 也有相同官方共同祖先。
+- 验证：`git merge-base HEAD origin/main`、`git merge-base 6fba11c origin/main`、`git show` 父提交和版本声明、`git diff c948ebe HEAD -- pyproject.toml`、`git diff --check -- develop.md` 通过。官方 GitHub/原始文件网页读取返回 Cache miss，未据此作额外在线验证；本地没有 tag 引用。未 fetch、切分支、训练或提交推送。
+
+## 2026-12-12 — 记录 GSM8K flip 的完整梯度与伪代码
+
+- 改动范围与文件：无代码改动，更新 `docs/dtv_flip.md` 和 `develop.md`。沿实际 launcher、GRPO loss、DTVFlipTrainer 与优化器调用核对 full policy+beta*KL 的评分与翻转范围，新增完整 loss 定义、DTV/LOO 参考范围、两种配额、frequency、signed mean、原优化器及日志伪代码。明确 batch 的 16 条评分与每题 4 条 advantage 分组、LoRA 求导范围、KL 日志保持普通均值、Random Flip 和 Filter 的差别。
+- 验证命令与结果：只读逐函数核对实现；标准库 AST 提取实际 nearest_even_quota，验证 16/32/64/512 的 0.1 配额为 2/4/6/52，复核旧配额序列 1/2/1/2/2 和 frequency=2 相位 1/3/5；检查 Markdown 围栏与代码引用。`git diff --check -- docs/dtv_flip.md develop.md` 通过。
+- 已知风险/待办：本次仅补充实验说明，未执行训练或改动梯度计算。具体历史 run 仍以其 decisions JSONL 的 scope、quota_policy、frequency、score_objective 和 flip_application 为准。梯度累积时各 micro-batch 独立评分与配额，频率共用 actor update 相位。
+
+## 2026-12-21 — 评估旧 Tunix 增加 SAGE EMA 的改动范围
+
+- 改动范围与文件：无代码改动，仅更新 `develop.md`。检查 DTVFlipTrainer、launcher、RL cluster 与 checkpoint 管理，评估新增 batch SAGE reference 并复用现有 flip/filter 预算、频次与聚合的实现复杂度。当前代码尚无 SAGE EMA 状态。
+- 核对结果：现有训练步骤已具有完整梯度、选负分和两种编辑聚合。主要新增项为 FP32 EMA 状态和偏差校正、跨逻辑更新的状态管理、方法入口及日志。旧 checkpoint 仅保存模型参数与 JSON metadata，EMA 张量需要专门保存和恢复。原 vmap 形成 per-completion 梯度树，真实 1B 的流式实现需要额外计算与有限精度一致性验证。
+- 验证与待办：只读追踪 `_train_step`、`signed_mean`、`_kept_mean`、frequency 相位、Optax MultiSteps 和 checkpoint save/restore。`git diff --check -- develop.md` 通过。建议 frequency 仅控制编辑、EMA 每次逻辑更新推进一次，作为待确认的设计语义。既往 EMA 失败实现未提供，无法由旧 pre-train accuracy 判断其故障来源；本次未实现或运行 SAGE。
+
+## 2026-12-21 — 本地实现旧 Gemma/GSM8K SAGE EMA
+
+- 改动范围：新增 batch SAGE 的 flip/filter 分支，保留原 GRPO full policy+KL loss。FP32 原始均值进入未校正 EMA，并按逻辑更新计数校正 reference；frequency 只控制编辑，跳过步仍推进 EMA。流式逐 completion 梯度避免 N×P 数组；原 learner 分次传入的累积 micro-batch 跨调用合并，一次逻辑 batch 只更新一次 EMA/Adam。复用现有最近偶数/累计预算和稳定负分选择，另支持 all-negative。
+- 修改文件：新增 `tunix/rl/sage_trainer.py`、`my_example/run_sage.sh`、`tests/rl/sage_trainer_test.py`、`docs/sage.md`；修改 `tunix/rl/rl_cluster.py`、`tunix/rl/grpo/grpo_learner.py`、`my_example/run_dtv_flip.sh`、`my_example/main.py` 和 `develop.md`。SAGE 默认禁用训练 checkpoint 加载/保存及最终 merged 模型导出，post-eval 使用内存参数。新增 smoke 输入截断保留原691步LR schedule和数据切分。
+- 验证：新建 `/private/tmp/tunix-sage-venv` 本地CPU环境，JAX/JAXlib 0.8.1、Flax 0.12.6、Optax 0.2.8。四CPU隔离模式 SAGE 14项通过，包含 EMA前三步解析式、beta0与旧DTV/Adam的FP32和BF16对照、真实GRPO loss的16条评分、signed full loss梯度、零预算、frequency跳过步、padding、LoRA与四设备JIT、非有限loss不推进状态、跨调用梯度累积、checkpoint关闭和launcher。旧 DTV flip 回归31项通过。命令为 `TUNIX_SAGE_TEST_ISOLATED=1 JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=4 /private/tmp/tunix-sage-venv/bin/python -m unittest discover -s tests/rl -p sage_trainer_test.py`，旧回归使用 `TUNIX_FLIP_TEST_ISOLATED=1` 与 `dtv_flip_trainer_test.py`。Ruff E9/F、py_compile、两个launcher的bash -n和git diff --check通过。
+- 已知限制：隔离测试替代Trainer基类，不代表完整生产依赖/真实1B/TPU验证；本地Python为3.12。流式与旧并行归约可能存在舍入差异，BF16对照采用显式容差，不声称位级复现。JSONL保存逐条决策和梯度均值/EMA/reference范数，不保存完整梯度向量；无checkpoint时中断需从头重跑。
+- 执行范围：最初获授权时仅查询过TPU节点列表，未启动远端任务。用户随后明确只改本地，后续无TPU访问、提交或推送。服务器smoke与训练留待用户执行。
+
+## 2026-12-22 — 提交 SAGE 实现并准备正式启动命令
+
+- 改动范围与文件：本次无训练代码新增，仅更新 `develop.md`，提交已验证的 SAGE 实现、测试、启动脚本和相关算法文档。其余 rebuttal 文件保留工作区改动。
+- 启动口径：按前文主验证条件准备 seed21、Mismatch-20%、beta_EMA=0.5、固定 batch fraction=0.1、frequency=1 的单 worker 四芯片命令，原691次更新、768生成上限和完整pre/post评估，checkpoint及模型导出关闭。16条有效completion的最近偶数配额为2，实际编辑数受有限负分候选数量限制。
+- 验证：复核 SAGE 14项与旧DTV回归31项通过的本地日志；Ruff E9/F、两个launcher及服务器命令的bash -n、git diff --check通过。本次提交推送结果以Git输出为准，未执行服务器拉取或训练。

@@ -64,6 +64,9 @@ LABEL="dtv-flip_${SCORE}_${SCOPE}_${QUOTA_SLUG}_${RUN_TS}"
 if [ "$FILTER" = 1 ]; then
   LABEL="dtv-filter_${SCOPE}_${QUOTA_SLUG}_${RUN_TS}"
 fi
+if [ "${TUNIX_SAGE:-0}" = 1 ]; then
+  LABEL="sage_$([ "$FILTER" = 1 ] && echo filter || echo flip)_ema${TUNIX_SAGE_EMA_BETA:-0.5}_${QUOTA_SLUG}_${TUNIX_SAGE_BUDGET:-fraction}_${RUN_TS}"
+fi
 METRICS_LOG_DIR="/tmp/content/tmp/tensorboard/${LABEL}"
 CHECKPOINT_ROOT="/tmp/content/ckpts_${LABEL}"
 RESULTS_DIR="${TUNIX_MY_RESULT_DIR:-${ROOT_DIR}/my_example/my result}"

@@ -276,6 +276,15 @@ def main() -> None:
 
     try:
         print("Starting training...")
+        sage_enabled = os.environ.get("TUNIX_SAGE", "") == "1"
+        sage_smoke_steps = os.environ.get("TUNIX_SAGE_SMOKE_STEPS")
+        if sage_enabled and sage_smoke_steps:
+            smoke_steps = int(sage_smoke_steps)
+            if smoke_steps <= 0 or cfg.grpo.num_iterations != 1:
+                raise ValueError("SAGE smoke requires positive steps and num_iterations=1")
+            # Keep the original optimizer schedule and train/validation split.
+            train_dataset = train_dataset[:smoke_steps]
+            print(f"SAGE diagnostic: {smoke_steps} batches; LR schedule retains {max_steps} steps")
         with mesh:
             trainer.train(train_dataset, val_dataset)
         print("Training complete.")
@@ -293,7 +302,9 @@ def main() -> None:
             "model_params",
         )
 
-        if os.path.exists(trained_ckpt_path):
+        if sage_enabled:
+            print("SAGE: evaluating current in-memory parameters; checkpoints disabled.")
+        elif os.path.exists(trained_ckpt_path):
             abs_params = jax.tree.map(
                 lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype),
                 nnx.state(lora_policy, nnx.LoRAParam),
@@ -345,6 +356,10 @@ def main() -> None:
                     f"accuracy={accuracy}%, partial_accuracy={partial_accuracy}%, "
                     f"format_accuracy={format_accuracy}%"
                 )
+
+        if sage_enabled and os.environ.get("TUNIX_SAGE_SAVE_MODEL", "0") != "1":
+            print("SAGE: metrics and decisions saved; model export disabled.")
+            return
 
         output_dir = cfg.runtime.output_dir or f"./{cfg.model.model_id}-lora"
         if os.path.exists(output_dir):

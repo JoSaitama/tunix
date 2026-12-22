@@ -1,0 +1,381 @@
+"""SAGE fixed-input numerical oracles with an optional isolated Trainer import."""
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+from flax import nnx
+from flax import struct
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def load_modules():
+  if os.environ.get('TUNIX_SAGE_TEST_ISOLATED') != '1':
+    from tunix.rl import sage_trainer
+    from tunix.rl import dtv_flip_trainer
+    return sage_trainer, dtv_flip_trainer, None
+  os.environ['TUNIX_FLIP_TEST_ISOLATED'] = '1'
+  spec = importlib.util.spec_from_file_location('dtv_tests', ROOT / 'tests/rl/dtv_flip_trainer_test.py')
+  old = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(old)
+  source = ROOT / 'tunix/rl/sage_trainer.py'
+  tree = ast.parse(source.read_text())
+  tree.body = [node for node in tree.body if not (
+      isinstance(node, ast.ImportFrom) and node.module == 'tunix.rl')]
+  base = type('IsolatedTrainer', (), {'_post_process_train_step': lambda self, aux: None})
+  namespace = {'dtv': old.flip, 'rl_trainer': SimpleNamespace(Trainer=base)}
+  exec(compile(tree, str(source), 'exec'), namespace)
+  return SimpleNamespace(**namespace), old.flip, old
+
+
+sage, dtv, legacy = load_modules()
+
+
+@struct.dataclass
+class Example:
+  completion_ids: object
+  completion_mask: object
+  prompt_ids: object
+  advantages: object
+  old_per_token_logps: object
+  ref_per_token_logps: object
+
+
+class Model(nnx.Module):
+  def __init__(self, dtype=jnp.float32):
+    self.weight = nnx.Param(jnp.asarray([0.4, -0.2], dtype))
+
+
+def loss_fn(model, x, kl):
+  w = model.weight[...]
+  policy = jnp.sum(x * w, axis=-1)
+  penalty = kl * jnp.sum(w * w) / 2
+  return jnp.mean(policy + penalty), {'kl': jnp.mean(penalty)}
+
+
+def batch():
+  return dict(x=jnp.asarray([[2., 1.], [-3., 1.], [1., 2.], [-1., -3.]]),
+              kl=jnp.asarray([.08, .16, .04, .08]))
+
+
+def make_trainer(model, beta=.5, filter_only=False, fraction='0.5', frequency=1):
+  trainer = object.__new__(sage.SageTrainer)
+  trainer.ema_beta, trainer.budget = beta, 'fraction'
+  trainer.filter_only, trainer.frequency = filter_only, frequency
+  trainer.quota_policy = 'batch_nearest_even'
+  trainer.numerator, trainer.denominator = dtv.ratio_terms(fraction)
+  trainer.decisions_path = None
+  trainer._lora_enabled, trainer._has_aux = False, True
+  trainer.gen_model_input_fn = lambda x: x
+  trainer.loss_fn = loss_fn
+  trainer.rl_metrics_to_log = {}
+  optimizer = nnx.Optimizer(model, optax.adamw(1e-3, weight_decay=.1), wrt=nnx.Param)
+  optimizer.sage = sage.SageState(nnx.to_pure_dict(nnx.state(model, nnx.Param)))
+  return trainer, optimizer
+
+
+def snapshot(model):
+  return jax.tree.map(lambda x: np.asarray(x).copy(), nnx.to_pure_dict(nnx.state(model)))
+
+
+def assert_trees(test, left, right, **kwargs):
+  a, ta = jax.tree.flatten(left)
+  b, tb = jax.tree.flatten(right)
+  test.assertEqual(ta, tb)
+  for x, y in zip(a, b):
+    np.testing.assert_allclose(x, y, **kwargs)
+
+
+class SageTest(unittest.TestCase):
+  def test_ema_three_steps(self):
+    mean = [jnp.array([1., -2.]), jnp.array([-3., 4.]), jnp.array([5., 6.])]
+    moment, count = jnp.zeros(2), jnp.int32(0)
+    expected = [mean[0], (mean[0] + 2*mean[1])/3, (mean[0] + 2*mean[1] + 4*mean[2])/7]
+    for g, r in zip(mean, expected):
+      moment, count, reference = sage.update_reference(moment, g, count, .5)
+      np.testing.assert_allclose(reference, r, rtol=1e-6)
+      self.assertEqual(moment.dtype, jnp.float32)
+
+  def test_beta_zero_matches_old_dtv_and_adam(self):
+    for filter_only in (False, True):
+      for dtype in (jnp.float32, jnp.bfloat16):
+        with self.subTest(filter=filter_only, dtype=dtype):
+          model, oracle = Model(dtype), Model(dtype)
+          trainer, optimizer = make_trainer(model, beta=0, filter_only=filter_only)
+          data = batch()
+          grads = jax.vmap(nnx.grad(loss_fn, argnums=nnx.DiffState(0, nnx.Param),
+                                     has_aux=True), in_axes=(None, 0, 0))(oracle, data['x'], data['kl'])[0]
+          scores = dtv.alignment_scores(grads)
+          weights = dtv._lowest_negative_weights(scores, 2)
+          if filter_only:
+            weights = (weights > 0).astype(jnp.float32)
+            direction = dtv._kept_mean(grads, weights)
+          else:
+            direction = dtv.signed_mean(grads, weights)
+          expected_optimizer = nnx.Optimizer(oracle, optax.adamw(1e-3, weight_decay=.1), wrt=nnx.Param)
+          expected_optimizer.update(oracle, direction)
+          _, aux = nnx.jit(trainer._train_step)(model, optimizer, data)
+          np.testing.assert_allclose(aux['sage_scores'], scores, rtol=.02 if dtype == jnp.bfloat16 else 1e-6)
+          np.testing.assert_array_equal(aux['sage_weights'], weights)
+          np.testing.assert_allclose(model.weight[...], oracle.weight[...], rtol=.01 if dtype == jnp.bfloat16 else 1e-6)
+          assert_trees(self, nnx.to_pure_dict(nnx.state(optimizer.opt_state)),
+                       nnx.to_pure_dict(nnx.state(expected_optimizer.opt_state)), rtol=.02, atol=1e-6)
+
+  def test_streamed_edit_matches_signed_loss(self):
+    for filter_only in (False, True):
+      model, oracle = Model(), Model()
+      trainer, optimizer = make_trainer(model, filter_only=filter_only)
+      expected_optimizer = nnx.Optimizer(oracle, optax.adamw(1e-3, weight_decay=.1), wrt=nnx.Param)
+      _, aux = nnx.jit(trainer._train_step)(model, optimizer, batch())
+      weights = aux['sage_weights']
+
+      def signed(model):
+        data = batch()
+        values, _ = jax.vmap(loss_fn, in_axes=(None, 0, 0))(model, data['x'], data['kl'])
+        denominator = jnp.maximum(jnp.sum(weights > 0), 1) if filter_only else len(weights)
+        return jnp.sum(weights * values) / denominator
+
+      gradient = nnx.grad(signed, argnums=nnx.DiffState(0, nnx.Param))(oracle)
+      expected_optimizer.update(oracle, gradient)
+      np.testing.assert_allclose(model.weight[...], oracle.weight[...], rtol=1e-6)
+      assert_trees(self, nnx.to_pure_dict(nnx.state(optimizer.opt_state)),
+                   nnx.to_pure_dict(nnx.state(expected_optimizer.opt_state)), rtol=1e-6, atol=1e-8)
+
+  def test_zero_budget_matches_vanilla(self):
+    model, oracle = Model(), Model()
+    trainer, optimizer = make_trainer(model, fraction='0')
+    other = nnx.Optimizer(oracle, optax.adamw(1e-3, weight_decay=.1), wrt=nnx.Param)
+    step = nnx.jit(trainer._train_step)
+
+    @nnx.jit
+    def vanilla(model, optimizer, data):
+      g = nnx.grad(loss_fn, argnums=nnx.DiffState(0, nnx.Param), has_aux=True)(model, **data)[0]
+      optimizer.update(model, g)
+
+    for _ in range(3):
+      step(model, optimizer, batch())
+      vanilla(oracle, other, batch())
+    np.testing.assert_array_equal(model.weight[...], oracle.weight[...])
+    assert_trees(self, nnx.to_pure_dict(nnx.state(optimizer.opt_state)),
+                 nnx.to_pure_dict(nnx.state(other.opt_state)), rtol=1e-6, atol=1e-8)
+    self.assertEqual(int(optimizer.sage.count[...]), 3)
+
+  def test_frequency_advances_raw_ema_on_skipped_update(self):
+    model = Model()
+    trainer, optimizer = make_trainer(model, frequency=2)
+    step = nnx.jit(trainer._train_step)
+    expected_moment = jnp.zeros(2)
+    for t in range(1, 4):
+      before = nnx.to_pure_dict(nnx.grad(loss_fn, argnums=nnx.DiffState(0, nnx.Param),
+                                      has_aux=True)(model, **batch())[0])['weight']
+      expected_moment = .5*expected_moment + .5*before
+      _, aux = step(model, optimizer, batch())
+      self.assertEqual(bool(aux['sage_enabled']), t % 2 == 1)
+      self.assertEqual(int(optimizer.sage.count[...]), t)
+      np.testing.assert_allclose(optimizer.sage.moment.get_value()['weight'], expected_moment, rtol=1e-6)
+
+  def test_score_only_nonfinite_and_stable_ties(self):
+    scores = jnp.array([float('nan'), -2., -2., float('inf'), 0., -1.])
+    weights, selected = sage.select_weights(scores, jnp.ones(6, bool), 1)
+    np.testing.assert_array_equal(weights, [1, -1, 1, 1, 1, 1])
+    self.assertEqual(int(selected.sum()), 1)
+
+  def test_nonfinite_loss_leaves_model_adam_ema_untouched(self):
+    for compiled in (False, True):
+      model = Model()
+      trainer, optimizer = make_trainer(model)
+      before_model, before_optimizer = snapshot(model), snapshot(optimizer)
+      data = batch()
+      data['x'] = data['x'].at[0, 0].set(jnp.nan)
+      call = nnx.jit(trainer._train_step) if compiled else trainer._train_step
+      with self.assertRaises(Exception):
+        out = call(model, optimizer, data)
+        jax.block_until_ready(out)
+      assert_trees(self, before_model, snapshot(model), rtol=0, atol=0)
+      assert_trees(self, before_optimizer, snapshot(optimizer), rtol=0, atol=0)
+
+  def test_decisions_log_has_method_and_full_loss_scope(self):
+    model = Model()
+    trainer, optimizer = make_trainer(model)
+    with tempfile.TemporaryDirectory() as folder:
+      trainer.decisions_path = str(Path(folder) / 'decisions.jsonl')
+      _, aux = trainer._train_step(model, optimizer, batch())
+      trainer._post_process_train_step(aux)
+      record = json.loads(Path(trainer.decisions_path).read_text())
+      self.assertEqual((record['method'], record['score_objective']), ('sage', 'total'))
+      self.assertEqual(record['sage_ema_step'], 1)
+      self.assertEqual(len(record['scores']), 4)
+
+  def test_real_grpo_loss_16_completions_and_padding(self):
+    if legacy is None:
+      from tunix.rl.grpo.grpo_learner import grpo_loss_fn as grpo_loss
+      from tunix.rl import common
+    else:
+      grpo_loss, common = legacy.load_grpo_loss()
+    from unittest import mock
+    config = SimpleNamespace(beta=.08, epsilon=.2, loss_algo='grpo',
+                             loss_agg_mode='sequence-mean-token-mean')
+    tokens = jnp.tile(jnp.array([[2, 3, 0], [3, 2, 4]]), (8, 1))
+    example = Example(tokens, tokens != 0, jnp.ones((16, 2), jnp.int32),
+                      jnp.linspace(-1., 1., 16), jnp.full((16, 3), -.07),
+                      jnp.full((16, 3), -.3))
+
+    def full_loss(model, train_example):
+      return grpo_loss(model, train_example, config, 0, 1)
+
+    def logps(model, completion_tokens, **kwargs):
+      del kwargs
+      return -.1 * model.weight[0] * completion_tokens - .07*model.weight[1]
+
+    with mock.patch.object(common, 'compute_per_token_logps', side_effect=logps):
+      for filter_only in (False, True):
+        model = Model()
+        trainer, optimizer = make_trainer(model, beta=0, fraction='0.1', filter_only=filter_only)
+        trainer.loss_fn = full_loss
+        trainer.gen_model_input_fn = lambda x: {'train_example': x}
+        grads = jax.vmap(nnx.grad(full_loss, argnums=nnx.DiffState(0, nnx.Param),
+                                  has_aux=True), in_axes=(None, 0))(model, example)[0]
+        expected_scores = dtv.alignment_scores(grads)
+        _, aux = nnx.jit(trainer._train_step)(model, optimizer, example)
+        np.testing.assert_allclose(aux['sage_scores'], expected_scores, rtol=2e-5, atol=1e-7)
+        expected_weights = dtv._lowest_negative_weights(expected_scores, 2)
+        if filter_only:
+          expected_weights = (expected_weights > 0).astype(jnp.float32)
+        np.testing.assert_array_equal(aux['sage_weights'], expected_weights)
+
+      padded = example.replace(completion_mask=example.completion_mask.at[-1].set(False))
+      model = Model()
+      trainer, optimizer = make_trainer(model, fraction='0.1')
+      trainer.loss_fn = full_loss
+      trainer.gen_model_input_fn = lambda x: {'train_example': x}
+      _, aux = nnx.jit(trainer._train_step)(model, optimizer, padded)
+      self.assertEqual(float(aux['sage_weights'][-1]), 0)
+      self.assertEqual(int(optimizer.sage.seen_all[...]), 15)
+
+  def test_lora_space_and_sharded_execution(self):
+    class LoRAModel(nnx.Module):
+      def __init__(self):
+        self.weight = nnx.LoRAParam(jnp.array([.4, -.2]))
+        self.backbone = nnx.Param(jnp.array([2., 3.]))
+    model = LoRAModel()
+    trainer, _ = make_trainer(model)
+    trainer._lora_enabled = True
+    optimizer = nnx.Optimizer(model, optax.adamw(1e-3), wrt=nnx.LoRAParam)
+    optimizer.sage = sage.SageState(nnx.to_pure_dict(nnx.state(model, nnx.LoRAParam)))
+    mesh = jax.sharding.Mesh(np.asarray(jax.local_devices()), ('data',))
+    data = jax.device_put(batch(), jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec('data')))
+    before = model.backbone[...].copy()
+    _, aux = nnx.jit(trainer._train_step)(model, optimizer, data)
+    np.testing.assert_array_equal(model.backbone[...], before)
+    self.assertEqual(int(aux['sage_ema_step']), 1)
+    self.assertEqual(list(optimizer.sage.moment.get_value()), ['weight'])
+
+  def test_all_negative_budget_and_quota_shortage(self):
+    scores = jnp.array([-3., -1., -2., 1.])
+    weights, selected = sage.select_weights(scores, jnp.ones(4, bool), 4)
+    np.testing.assert_array_equal(weights, [-1, -1, -1, 1])
+    self.assertEqual(int(selected.sum()), 3)
+    model = Model()
+    trainer, optimizer = make_trainer(model, fraction='0.1')
+    trainer.budget = 'all-negative'
+    _, aux = nnx.jit(trainer._train_step)(model, optimizer, batch())
+    self.assertEqual(int(aux['sage_quota']), 4)
+    self.assertEqual(int(aux['sage_count']), int((aux['sage_scores'] < 0).sum()))
+
+  def test_logical_batch_across_separate_calls(self):
+    model, oracle = Model(), Model()
+    trainer, optimizer = make_trainer(model)
+    other, other_optimizer = make_trainer(oracle)
+    trainer.optimizer = optimizer
+    trainer._iter_steps = 0
+    trainer.input_accumulation_steps = 2
+    trainer._pending_batches, trainer._pending_eval_ds = [], None
+    parent = sage.SageTrainer.__mro__[1]
+
+    def parent_train(self, data, eval_ds, skip_jit):
+      del eval_ds, skip_jit
+      for item in data:
+        nnx.jit(self._train_step)(model, optimizer, item)
+        self._iter_steps += 1
+
+    data = batch()
+    first, second = [jax.tree.map(lambda x: x[start:start+2], data) for start in (0, 2)]
+    with mock.patch.object(parent, 'train', parent_train, create=True):
+      trainer.train([first])
+      self.assertEqual(int(optimizer.sage.count[...]), 0)
+      self.assertEqual(int(optimizer.step[...]), 0)
+      self.assertEqual(trainer.iter_steps, 1)
+      trainer.train([second])
+    nnx.jit(other._train_step)(oracle, other_optimizer, data)
+    self.assertEqual(int(optimizer.sage.count[...]), 1)
+    self.assertEqual(int(optimizer.step[...]), 1)
+    self.assertEqual(trainer.iter_steps, 2)
+    assert_trees(self, snapshot(optimizer), snapshot(other_optimizer), rtol=1e-6, atol=1e-8)
+    np.testing.assert_array_equal(model.weight[...], oracle.weight[...])
+
+  def test_constructor_disables_checkpoint_without_mutating_config(self):
+    class Config:
+      gradient_accumulation_steps = 2
+      checkpoint_root_directory = '/original/checkpoints'
+      def get_with_default(self, key, default):
+        return getattr(self, key, default)
+    original = Config()
+
+    def initialize(self, *, model, optimizer, training_config):
+      self.config, self.model = training_config, model
+      self._lora_enabled = False
+      self.optimizer = nnx.Optimizer(model, optimizer, wrt=nnx.Param)
+
+    with mock.patch.object(sage.SageTrainer.__mro__[1], '__init__', initialize):
+      trainer = sage.SageTrainer(model=Model(), optimizer=optax.adamw(.001),
+                                training_config=original)
+    self.assertIsNone(trainer.config.checkpoint_root_directory)
+    self.assertEqual(original.checkpoint_root_directory, '/original/checkpoints')
+    self.assertEqual(trainer.input_accumulation_steps, 2)
+    self.assertEqual(trainer.config.gradient_accumulation_steps, 1)
+    self.assertEqual(int(trainer.optimizer.sage.count[...]), 0)
+
+  def test_launcher_flip_filter_and_parameters(self):
+    with tempfile.TemporaryDirectory() as folder:
+      root = Path(folder)
+      scripts = root / 'my_example'
+      scripts.mkdir()
+      for name in ('run_sage.sh', 'run_dtv_flip.sh'):
+        (scripts / name).write_text((ROOT / 'my_example' / name).read_text())
+      downstream = scripts / 'run_grpo_gemma.sh'
+      downstream.write_text('''#!/bin/bash
+printf '%s\\n' "$TUNIX_SAGE" "$TUNIX_SAGE_EMA_BETA" "$TUNIX_DTV_FILTER" "$TUNIX_DTV_FLIP_FREQUENCY" "$TUNIX_DTV_FLIP_BATCH_FRACTION" "$TUNIX_DTV_FLIP_DECISIONS_PATH" > "$CAPTURE"
+''')
+      downstream.chmod(0o755)
+      (scripts / 'save_results_to_my_result.py').write_text('pass\n')
+      results = root / 'results'
+      results.mkdir()
+      env = dict(os.environ, CAPTURE=str(root / 'capture'),
+                 PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'],
+                 TUNIX_MY_RESULT_DIR=str(results), TUNIX_SAGE_EMA_BETA='0',
+                 TUNIX_DTV_FLIP_FREQUENCY='2', TUNIX_DTV_FLIP_BATCH_FRACTION='0.1')
+      for edit in ('flip', 'filter'):
+        run = subprocess.run(['bash', str(scripts / 'run_sage.sh'), edit],
+                             env=env, text=True, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        values = (root / 'capture').read_text().splitlines()
+        self.assertEqual(values[:5], ['1', '0', '1' if edit == 'filter' else '0', '2', '0.1'])
+        self.assertIn('sage_' + edit + '_ema0_', values[5])
+
+
+if __name__ == '__main__':
+  unittest.main()

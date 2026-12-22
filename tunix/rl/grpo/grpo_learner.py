@@ -163,6 +163,10 @@ class GRPOLearner(rl_learner.RLLearner[TGrpoConfig]):
     policy_loss_fn = function_registry.get_policy_loss_fn(
         self.algo_config.policy_loss_fn
     )
+    if getattr(self.rl_cluster.actor_trainer, "requires_sequence_mean", False):
+      if (self.algo_config.policy_loss_fn != "grpo"
+          or self.algo_config.loss_agg_mode != "sequence-mean-token-mean"):
+        raise ValueError("SAGE requires the existing sequence-mean-token-mean GRPO loss.")
 
     # Workaround for passing in importance_sampling_algo as jax transforms
     # doesn't like partial functions with kwargs.

@@ -1,0 +1,303 @@
+"""Batch SAGE reference with streaming full-loss gradients and fresh-run state."""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import os
+
+from flax import nnx
+import jax
+import jax.numpy as jnp
+import numpy as np
+from tunix.rl import dtv_flip_trainer as dtv
+from tunix.rl import trainer as rl_trainer
+
+
+def configuration_from_environment(environ):
+  config = dtv.configuration_from_environment(environ)
+  if config['scope'] != 'batch' or config['loo'] or config['random_flip_seed'] is not None:
+    raise ValueError('SAGE requires batch full-loss scoring without LOO or random flip.')
+  beta = float(environ.get('TUNIX_SAGE_EMA_BETA', '0.5'))
+  if not math.isfinite(beta) or not 0 <= beta < 1:
+    raise ValueError('TUNIX_SAGE_EMA_BETA must be finite and in [0, 1).')
+  budget = environ.get('TUNIX_SAGE_BUDGET', 'fraction')
+  if budget not in ('fraction', 'all-negative'):
+    raise ValueError('TUNIX_SAGE_BUDGET must be fraction or all-negative.')
+  return dict(
+      ema_beta=beta, budget=budget, filter_only=config['filter_only'],
+      batch_flip_fraction=config['batch_flip_fraction'],
+      max_flip_fraction=config['max_flip_fraction'], frequency=config['frequency'],
+      decisions_path=config['decisions_path'],
+  )
+
+
+def tree_finite(tree):
+  return jnp.all(jnp.stack([jnp.all(jnp.isfinite(x)) for x in jax.tree.leaves(tree)]))
+
+
+def tree_norm(tree):
+  return jnp.sqrt(sum(jnp.sum(jnp.square(x.astype(jnp.float32)))
+                      for x in jax.tree.leaves(tree)))
+
+
+def update_reference(moment, raw_mean, count, beta):
+  next_count = count + 1
+  next_moment = jax.tree.map(
+      lambda m, g: beta * m + (1 - beta) * g.astype(jnp.float32), moment, raw_mean
+  )
+  reference = jax.tree.map(
+      lambda m: m / (1 - beta ** next_count), next_moment
+  )
+  return next_moment, next_count, reference
+
+
+def score_gradient(gradient, reference, *, legacy_dtype=False):
+  # beta=0 retains the old DTV leaf multiplication/reduction precision.
+  def inner(g, r):
+    if legacy_dtype:
+      return jnp.sum(g * r.astype(g.dtype))
+    return jnp.sum(g.astype(jnp.float32) * r)
+  return sum(jax.tree.leaves(jax.tree.map(inner, gradient, reference)))
+
+
+def select_weights(scores, valid, quota, *, filter_only=False):
+  candidates = valid & jnp.isfinite(scores) & (scores < 0)
+  order = jnp.argsort(jnp.where(candidates, scores, jnp.inf), stable=True)
+  rank = jnp.empty_like(order).at[order].set(jnp.arange(scores.size))
+  selected = candidates & (rank < quota)
+  weights = jnp.where(valid, jnp.where(selected, 0.0 if filter_only else -1.0, 1.0), 0.0)
+  return jax.lax.stop_gradient(weights), selected
+
+
+class SageState(nnx.Module):
+  def __init__(self, parameters):
+    self.moment = nnx.Variable(jax.tree.map(
+        lambda x: jnp.zeros_like(x, dtype=jnp.float32), parameters))
+    self.count = nnx.Variable(jnp.int32(0))
+    self.remainder = nnx.Variable(jnp.int32(0))
+    self.seen_active = nnx.Variable(jnp.int32(0))
+    self.seen_all = nnx.Variable(jnp.int32(0))
+    self.edited = nnx.Variable(jnp.int32(0))
+
+
+class SageTrainer(rl_trainer.Trainer):
+  """One EMA and optimizer update for each complete logical batch.
+
+  Existing upstream micro-batches are concatenated as input tokens before the
+  trainer step. Gradient passes process one completion at a time, using O(P)
+  gradient memory. No N-by-P gradient array or JVP is constructed.
+  """
+
+  requires_sequence_mean = True
+
+  def __init__(self, *args, ema_beta=0.5, budget='fraction', filter_only=False,
+               batch_flip_fraction=None, max_flip_fraction='0.1', frequency=1,
+               decisions_path=None, **kwargs):
+    if not math.isfinite(ema_beta) or not 0 <= ema_beta < 1:
+      raise ValueError('SAGE EMA beta must be finite and in [0, 1).')
+    if budget not in ('fraction', 'all-negative'):
+      raise ValueError('Unsupported SAGE budget.')
+    config = copy.copy(kwargs['training_config'])
+    self.input_accumulation_steps = config.get_with_default('gradient_accumulation_steps', 1)
+    self._pending_batches = []
+    self._pending_eval_ds = None
+    config.gradient_accumulation_steps = 1
+    config.checkpoint_root_directory = None
+    kwargs['training_config'] = config
+    self.ema_beta = ema_beta
+    self.budget = budget
+    self.filter_only = filter_only
+    self.frequency = dtv.flip_frequency(frequency)
+    self.quota_policy = ('cumulative_floor_no_catchup' if batch_flip_fraction is None
+                         else 'batch_nearest_even')
+    self.numerator, self.denominator = dtv.ratio_terms(
+        max_flip_fraction if batch_flip_fraction is None else batch_flip_fraction)
+    self.decisions_path = decisions_path
+    super().__init__(*args, **kwargs)
+    parameters = nnx.to_pure_dict(nnx.state(
+        self.model, nnx.LoRAParam if self._lora_enabled else nnx.Param))
+    self.optimizer.sage = SageState(parameters)
+    if decisions_path:
+      os.makedirs(os.path.dirname(os.path.abspath(decisions_path)), exist_ok=True)
+
+  @property
+  def iter_steps(self):
+    return self._iter_steps * self.input_accumulation_steps + len(self._pending_batches)
+
+  def train(self, train_ds, eval_ds=None, skip_jit=False):
+    if self.input_accumulation_steps == 1:
+      return super().train(train_ds, eval_ds, skip_jit)
+    # RLLearner may pass one micro-batch per call, so buffer across calls.
+    for micro_batch in train_ds:
+      self._pending_batches.append(micro_batch)
+      if self._pending_eval_ds is None:
+        self._pending_eval_ds = eval_ds
+      if len(self._pending_batches) == self.input_accumulation_steps:
+        logical_batch = jax.tree.map(
+            lambda *arrays: jnp.concatenate(arrays, axis=0), *self._pending_batches)
+        evaluation = self._pending_eval_ds
+        self._pending_batches, self._pending_eval_ds = [], None
+        super().train([logical_batch], evaluation, skip_jit)
+
+  def close(self):
+    if self._pending_batches:
+      raise ValueError('Incomplete SAGE logical optimizer batch at shutdown.')
+    return super().close()
+
+  def _train_step(self, model, optimizer, inputs):
+    inputs = self.gen_model_input_fn(inputs)
+    n = jax.tree.leaves(inputs)[0].shape[0]
+    if n == 0:
+      raise ValueError('SAGE requires a nonempty completion batch.')
+    example = inputs.get('train_example') if isinstance(inputs, dict) else inputs
+    mask = getattr(example, 'completion_mask', None)
+    valid = jnp.ones(n, dtype=bool) if mask is None else jnp.any(mask != 0, axis=-1)
+    population = jnp.sum(valid)
+    denominator = jnp.maximum(population, 1)
+    wrt = nnx.LoRAParam if self._lora_enabled else nnx.Param
+    template = nnx.state(model, wrt)
+    parameters = nnx.to_pure_dict(template)
+    zero = jax.tree.map(lambda x: jnp.zeros_like(x, dtype=jnp.float32), parameters)
+
+    def sample_loss(model, item):
+      return self.loss_fn(model, **item) if isinstance(item, dict) else self.loss_fn(model, item)
+
+    graphdef, trainable, frozen = nnx.split(model, wrt, ...)
+
+    def functional_loss(parameters, item):
+      return sample_loss(nnx.merge(graphdef, parameters, frozen), item)
+
+    grad_fn = jax.value_and_grad(functional_loss, has_aux=True)
+
+    def sample(i):
+      item = jax.tree.map(lambda x: jax.lax.dynamic_slice_in_dim(x, i, 1, axis=0), inputs)
+      (loss, aux), gradient = grad_fn(trainable, item)
+      return loss, aux, nnx.to_pure_dict(gradient)
+
+    # Obtain the aux structure without another executed forward pass.
+    loss_shape, aux_shape, _ = jax.eval_shape(lambda: sample(0))
+    zero_aux = jax.tree.map(lambda x: jnp.zeros(x.shape, x.dtype), aux_shape)
+
+    def valid_sample(i):
+      return jax.lax.cond(valid[i], sample,
+                          lambda _: (jnp.zeros(loss_shape.shape, loss_shape.dtype), zero_aux,
+                                     jax.tree.map(jnp.zeros_like, parameters)), i)
+
+    def collect(total, i):
+      loss, aux, g = valid_sample(i)
+      return jax.tree.map(lambda s, x: s + x.astype(jnp.float32), total, g), (loss, aux)
+
+    total, (losses, sample_aux) = jax.lax.scan(collect, zero, jnp.arange(n))
+    raw_mean = jax.tree.map(lambda g: g / denominator, total)
+    state = optimizer.sage
+    moment, count, reference = update_reference(state.moment.get_value(), raw_mean,
+                                                state.count[...], self.ema_beta)
+    reference = jax.tree.map(jax.lax.stop_gradient, reference)
+    enabled = (state.count[...] % self.frequency) == 0
+    remainder = state.remainder[...]
+    if self.budget == 'all-negative':
+      quota, next_remainder = population, remainder
+    elif self.quota_policy == 'batch_nearest_even':
+      quota = 2 * jnp.minimum((population * self.numerator + self.denominator)
+                             // (2 * self.denominator), population // 2)
+      next_remainder = remainder
+    else:
+      quota, next_remainder = jnp.divmod(population * self.numerator + remainder,
+                                        self.denominator)
+    quota = jnp.where(enabled, quota, 0)
+
+    def score_one(_, i):
+      _, _, gradient = valid_sample(i)
+      score = score_gradient(gradient, reference, legacy_dtype=self.ema_beta == 0)
+      return None, score
+
+    scores = jax.lax.cond(
+        enabled, lambda: jax.lax.scan(score_one, None, jnp.arange(n))[1].astype(jnp.float32),
+        lambda: jnp.zeros(n, dtype=jnp.float32))
+    weights, selected = select_weights(scores, valid, quota, filter_only=self.filter_only)
+    retained = jnp.sum(weights > 0) if self.filter_only else population
+    update_denominator = jnp.maximum(retained, 1)
+
+    def signed_pass():
+      def add(total, i):
+        _, _, g = valid_sample(i)
+        return jax.tree.map(lambda s, x: s + weights[i] * x.astype(jnp.float32), total, g), None
+      summed, _ = jax.lax.scan(add, zero, jnp.arange(n))
+      def normalize(g, p):
+        # Existing filter sums in the gradient dtype before dividing; flip
+        # uses a mean with FP32 accumulation for BF16 leaves.
+        if self.filter_only:
+          return (g.astype(p.dtype) / update_denominator).astype(p.dtype)
+        return (g / update_denominator).astype(p.dtype)
+      return jax.tree.map(normalize, summed, parameters)
+
+    def ordinary_pass():
+      # Preserve the original batch differentiation when no editing is needed.
+      (_, _), gradient = grad_fn(trainable, inputs)
+      return nnx.to_pure_dict(gradient)
+
+    direction = jax.lax.cond(jnp.any(selected) | ~jnp.all(valid), signed_pass, ordinary_pass)
+    loss = jnp.sum(weights * losses) / update_denominator
+    raw_loss = jnp.sum(losses) / denominator
+    aux_weights = (weights > 0) if self.filter_only else valid
+    aux = jax.tree.map(lambda x: jnp.sum(x * aux_weights) / update_denominator, sample_aux)
+    finite = ((population > 0) & tree_finite((losses, raw_mean, moment, reference, direction))
+              & jnp.isfinite(loss))
+
+    def commit(model, optimizer):
+      # A finite score is not required; a finite loss/gradient/EMA is required.
+      gradients = nnx.state(model, wrt)
+      nnx.replace_by_pure_dict(gradients, direction)
+      optimizer.update(model, gradients)
+      optimizer.sage.moment.set_value(moment)
+      optimizer.sage.count[...] = count
+      optimizer.sage.remainder[...] = jnp.where(enabled, next_remainder, remainder)
+      optimizer.sage.seen_all[...] += population
+      optimizer.sage.seen_active[...] += jnp.where(enabled, population, 0)
+      optimizer.sage.edited[...] += jnp.sum(selected)
+
+    nnx.cond(finite, commit, lambda model, optimizer: None, model, optimizer)
+    def fail(_):
+      def raise_error():
+        raise FloatingPointError('SAGE: nonfinite loss, raw/update gradient or EMA; state not advanced.')
+      jax.debug.callback(raise_error)
+    jax.lax.cond(finite, lambda _: None, fail, None)
+    aux.update(
+        skipped_samples=jnp.sum(selected) if self.filter_only else jnp.int32(0),
+        self_inf_kept_fraction=retained / denominator if self.filter_only else jnp.float32(1),
+        sage_raw_loss=raw_loss, sage_enabled=enabled, sage_quota=quota,
+        sage_count=jnp.sum(selected), sage_fraction=jnp.sum(selected) / denominator,
+        sage_ema_step=count, sage_raw_mean_norm=tree_norm(raw_mean),
+        sage_ema_norm=tree_norm(moment), sage_reference_norm=tree_norm(reference),
+        sage_nonfinite_scores=jnp.sum(valid & ~jnp.isfinite(scores)),
+        sage_active_fraction=state.edited[...] / jnp.maximum(state.seen_active[...], 1),
+        sage_cumulative_fraction=state.edited[...] / jnp.maximum(state.seen_all[...], 1),
+        sage_scores=scores, sage_weights=weights, sage_valid=valid,
+    )
+    return loss, aux
+
+  def _post_process_train_step(self, aux):
+    scores, weights, valid = (np.asarray(aux.pop('sage_' + key))
+                              for key in ('scores', 'weights', 'valid'))
+    if self.decisions_path:
+      enabled = bool(aux['sage_enabled'])
+      record = dict(
+          method='sage', edit='filter' if self.filter_only else 'flip',
+          ema_beta=self.ema_beta, score_objective='total', edit_application='full',
+          scope='batch', frequency=self.frequency, quota_policy=self.quota_policy,
+          budget=self.budget, configured_fraction=self.numerator / self.denominator,
+          valid=valid.tolist(), selected_indices=np.flatnonzero(valid & (weights != 1)).tolist(),
+          scores=[float(s) if np.isfinite(s) else None for s in scores] if enabled else None,
+          nonfinite_score_indices=np.flatnonzero(valid & ~np.isfinite(scores)).tolist(),
+          weights=weights.tolist(),
+          **{key: np.asarray(value).item() if np.isfinite(value) else None
+             for key, value in aux.items() if key.startswith('sage_')},
+      )
+      with open(self.decisions_path, 'a', encoding='utf-8') as output:
+        output.write(json.dumps(record, allow_nan=False) + '\n')
+    for key in aux:
+      if key.startswith('sage_'):
+        self.rl_metrics_to_log.setdefault(key, np.mean)
+    super()._post_process_train_step(aux)

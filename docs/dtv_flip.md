@@ -10,12 +10,153 @@
 - DTV-LOO：`s_i = dot(g_i, sum_{j != i}(g_j) / (N - 1))`。
 - 仅 `s_i < 0` 的样本有资格翻转；在本批配额内选 score 最低的样本，使用 `w_i=-1`。其他样本（包括未入选负分）使用 `w_i=+1`。同分按原 completion 索引稳定选择。
 - 更新梯度为 `sum_i(w_i * g_i) / N`，不除以权重和。
-- LOO 最低保留比例不适用于 flip；DTV 和 DTV-LOO 共用累计比例预算。
+- DTV 和 DTV-LOO 支持下述两种配额，LOO 最低保留比例不适用于 flip。
 
 batch 指现有 trainer 一次 `_train_step` 的 micro-batch；group 指其中同一
 prompt 的 `num_generations` 个 sample。与原方法一样，在当前可训练参数上
 计算梯度（启用 LoRA 时为 LoRA 参数）。不跨梯度累积步骤重新计算全局分数。
 非法 group 布局或 LOO population 小于 2 会报错；非有限 score 会中止该次执行。
+
+## 完整算法与实验口径（2026-12-12 核对）
+
+本节对应 `run_dtv_flip.sh dtv batch`、`dtv-loo batch` 和其 group 变体。
+当前 flip 路由要求 full-gradient 配置，启用 policy-only 评分变量会报错。
+
+| 阶段 | 实际计算范围 |
+| --- | --- |
+| GRPO advantage | 同一 prompt 的 4 条 completion，以 reward 的组内均值和样本标准差归一化，标准差使用 `ddof=1`，分母加 `1e-4` |
+| 单 completion loss | 有效 completion token 上平均的 clipped policy loss 加 `beta * KL`，当前 GSM8K 默认 `beta=0.08` |
+| 单 completion 梯度 | 对上述完整 loss 求导，LoRA 训练只对 `nnx.LoRAParam` 求导 |
+| DTV / DTV-LOO reference | 由同一完整 loss 的原始梯度组成，参考集合由 batch/group 指定 |
+| 选择 flip | 负分中选分数最低的若干条，数量受配额限制 |
+| flip | 选中 completion 的完整 policy 与 KL 梯度一起乘 `-1` |
+| 聚合 | 按原 completion 数平均，再交给原有梯度裁剪和 AdamW |
+
+单 completion `i` 的数学定义如下。`m_it` 是已有 completion mask，
+`a_i` 是已计算并固定的 advantage，`p_it` 是 actor 对已有 token 的概率。
+`p_old,it` 来自 rollout 保存的 log-prob；未提供时使用当前 log-prob 的
+`stop_gradient` 副本。`p_ref,it` 来自固定 reference model。
+
+```text
+A_i = (reward_i - mean(rewards_of_same_prompt))
+      / (sample_std(rewards_of_same_prompt, ddof=1) + 1e-4)
+
+rho_it = exp(log p_it - log p_old,it)
+policy_it = -min(rho_it * A_i,
+                 clip(rho_it, 1-epsilon, 1+epsilon_high) * A_i)
+d_it = log p_ref,it - log p_it
+KL_it = exp(d_it) - d_it - 1
+L_i = sum_t m_it * (policy_it + beta * KL_it) / max(sum_t m_it, 1)
+g_i = gradient(L_i, trainable_parameters)
+```
+
+这是 GSM8K 标准 GRPO、`sequence-mean-token-mean` 聚合下的表达。
+rollout token、reward、advantage 和 reference/old log-prob 在该次求导中固定。
+batch 模式的 `C_i` 包含一次 trainer 调用的全部 completion，当前 4 个
+prompt × 4 条共 16 条。group 模式的 `C_i` 包含同一 prompt 的 4 条。
+advantage 的 prompt 分组与评分参考的 batch/group 是两个独立的范围。
+
+```text
+DTV:     s_i = dot(g_i, sum_{j in C_i} g_j / |C_i|)
+DTV-LOO: s_i = dot(g_i, sum_{j in C_i, j != i} g_j / (|C_i|-1))
+```
+
+内积涵盖全部可训练参数的所有坐标。DTV 包含自身贡献，LOO 去掉自身贡献。
+分数使用求导后、flip 前、梯度裁剪和 AdamW 前的梯度。
+DTV 保留梯度叶子的计算 dtype；LOO 先转为 float32，用
+`(dot(g_i, sum_j g_j) - dot(g_i, g_i)) / (|C_i|-1)` 求分数。
+负分判断和排序由实际有限精度分数决定。
+
+下面伪代码包括两种配额。`t` 是从 1 开始的 actor optimizer update 编号，
+`r` 是旧累计模式的小数余量，初始为 0。比例 `k=a/b` 按精确有理数表示。
+在当前 GSM8K 无梯度累积配置中，一次更新对应一次 16-completion trainer 调用。
+
+```text
+state = {fractional_remainder: 0, seen_active: 0, seen_all: 0, flipped: 0}
+theta = initial LoRA parameters
+optimizer_state = original AdamW state
+
+for actor_update t = 1, 2, ...:
+    B = original GRPO rollout and prepared training inputs
+    # 每题生成 4 条，按组计算 advantage，保存 mask/reference/old log-prob
+    N = number of completions in B
+    enabled = ((t - 1) mod frequency == 0)
+
+    if enabled:
+        for completion i in B:
+            L_i, aux_i = FULL_GRPO_LOSS(theta, B[i])
+            g_i = gradient(L_i, theta)
+
+        scores = DTV_OR_LOO(g_1, ..., g_N, score_scope)
+        fail if any score is NaN or infinite
+
+        if quota_mode == batch_nearest_even:
+            q = 2 * min(floor((N*a + b)/(2*b)), floor(N/2))
+        else:  # cumulative_floor_no_catchup
+            q, r_new = divmod(N*a + state.fractional_remainder, b)
+            state.fractional_remainder = r_new
+
+        candidates = indices with scores[i] < 0
+        candidates = stable_sort(candidates, key=(scores[i], i))
+        selected = first min(q, len(candidates)) entries
+        w_i = -1 if i in selected else +1
+        w = stop_gradient(w)
+        G = sum_i w_i * g_i / N
+        signed_loss = sum_i w_i * L_i / N
+        raw_loss = sum_i L_i / N
+        aux = ordinary mean_i(aux_i)  # KL 等指标使用原符号
+        state.seen_active += N
+        state.flipped += len(selected)
+    else:
+        G = gradient(original full batch GRPO loss, theta)
+        q = 0
+        selected = empty
+        scores = w = null
+        signed_loss = raw_loss = original full batch GRPO loss
+        aux = ordinary batch metrics
+        # 当前步跳过评分，小数余量和 active 计数暂停
+
+    state.seen_all += N
+    G = original clip_by_global_norm(G)  # 当前配置启用时
+    theta, optimizer_state = original AdamW(G, theta, optimizer_state)
+    record scores, weights, enabled, q, len(selected), signed_loss, raw_loss
+    record aux and measured flip fractions:
+        active_fraction = state.flipped / max(state.seen_active, 1)
+        overall_fraction = state.flipped / state.seen_all
+```
+
+启用步的负分不足时，未用整数名额到期作废。`frequency=1` 每步启用，
+`frequency=2` 第 1、3、5…步启用。逐 batch `k=0.1` 在 16 条时配额为 2，
+单次最多 12.5%；若只有 1 条负分就翻 1 条，没有负分就翻 0 条。
+两种配额共用 frequency。旧累计模式在连续启用的 16 条批次上给出
+`1,2,1,2,2,...`，跳过步不产生新配额。
+
+聚合可写为 `G = G_original - (2/N) * sum_{i in selected} g_i`。
+每条被选中的梯度均保留其翻转前范数，整批梯度的方向与范数可能改变。
+符号选择由 stop-gradient 固定；实现直接聚合已算出的梯度。
+AdamW 使用同一份动量状态，weight decay 在聚合之后由优化器执行。
+最终参数增量还受裁剪、动量、预条件与 weight decay 影响。
+
+若启用梯度累积，同一次 actor update 的 micro-batch 共用 frequency 相位；
+评分、配额及 signed mean 分别在各次 `_train_step` 上计算，再由既有优化器
+累计逻辑处理。伪代码中的原优化器调用应保留该累计包装。
+
+Random Flip 在启用步从全 batch 均匀无放回抽取 `q` 条，并对完整 loss 应用
+同一组正负号。它通过 signed batch loss 一次反传取得 `G`，省去逐样本梯度
+和 DTV 评分；此分支会抽满配额。DTV/LOO 则受负分候选数约束。
+定额 Filter 的 selected 梯度权重为 0，按保留数量归一化。
+
+决策 JSONL 使用 `score_objective="total"`、`flip_application="full"`
+记录 DTV/LOO 的评分与翻转范围；同时保存 `scope`、`quota_scope="batch"`、
+`quota_policy`、`configured_fraction`、`frequency`、`scores`、`weights`、
+实际翻转数以及 active/overall 实测比例。跳过步的 scores/weights 为 null。
+KL 辅助日志保持普通均值，日志中的正 KL 数值与完整 KL 梯度被翻转可以同时发生。
+
+代码对应 `tunix/rl/dtv_flip_trainer.py` 的 `alignment_scores`、
+`_lowest_negative_weights`、`select_flips`、`_train_step`，
+`tunix/rl/grpo/grpo_learner.py` 的 `grpo_loss_fn`、`compute_advantages`，
+`tunix/rl/common.py` 的 `compute_kl_divergence`、`aggregate_loss`，以及
+`my_example/train.py` 的 `build_optimizer`。
 
 ## 累计翻转配额（默认模式）
 

@@ -593,7 +593,14 @@ class RLCluster:
       )
     actor_trainer_kwargs = {}
     dbc_variant = os.environ.get("TUNIX_DBC_VARIANT", "").strip().lower()
-    if actor_config.use_dynamic_batch_curation and dbc_variant == "fixed_filter":
+    if (actor_config.use_dynamic_batch_curation and dbc_variant == "self_inf"
+        and os.environ.get("TUNIX_SAGE", "") == "1"):
+      from tunix.rl import sage_trainer  # pylint: disable=g-import-not-at-top
+      actor_trainer_cls = sage_trainer.SageTrainer
+      actor_trainer_kwargs.update(sage_trainer.configuration_from_environment(os.environ))
+      logging.info("SAGE: full-loss batch EMA reference, streaming gradients, no checkpoints: %s",
+                   actor_trainer_kwargs)
+    elif actor_config.use_dynamic_batch_curation and dbc_variant == "fixed_filter":
       method = os.environ.get("TUNIX_FIXED_FILTER_METHOD", "").strip().lower()
       scope = os.environ.get("TUNIX_FIXED_FILTER_SCOPE", "").strip().lower()
       try:
