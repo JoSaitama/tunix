@@ -296,6 +296,94 @@ class SageTest(unittest.TestCase):
     self.assertEqual(int(aux['sage_quota']), 4)
     self.assertEqual(int(aux['sage_count']), int((aux['sage_scores'] < 0).sum()))
 
+  def test_frozen_backbone_with_nested_nnx_jit(self):
+    class LoRAModel(nnx.Module):
+      def __init__(self):
+        self.weight = nnx.LoRAParam(jnp.array([.4, -.2]))
+        self.backbone = nnx.Param(jnp.array([[2., 1.], [-1., 3.]]))
+
+    @nnx.jit
+    def forward(model, x):
+      return jnp.sum((x @ model.backbone[...]) * model.weight[...], axis=-1)
+
+    def nested_loss(model, x, kl):
+      penalty = kl * jnp.sum(model.weight[...] ** 2) / 2
+      return jnp.mean(forward(model, x) + penalty), {'kl': jnp.mean(penalty)}
+
+    model = LoRAModel()
+    trainer, _ = make_trainer(model, frequency=2)
+    trainer._lora_enabled = True
+    trainer.loss_fn = nested_loss
+    optimizer = nnx.Optimizer(model, optax.adamw(.001), wrt=nnx.LoRAParam)
+    optimizer.sage = sage.SageState(nnx.to_pure_dict(nnx.state(model, nnx.LoRAParam)))
+    backbone_before = model.backbone[...].copy()
+    step = nnx.jit(trainer._train_step, donate_argnames=('optimizer',))
+    # The production trainer lowers once for TFLOPs before the first update.
+    step.lower(model, optimizer, batch()).compile()
+    self.assertEqual(int(optimizer.sage.count[...]), 0)
+    for update in range(1, 4):
+      _, aux = step(model, optimizer, batch())
+      self.assertEqual(int(aux['sage_ema_step']), update)
+      self.assertEqual(bool(aux['sage_enabled']), update % 2 == 1)
+      np.testing.assert_array_equal(model.backbone[...], backbone_before)
+
+  def test_production_logps_jit_with_frozen_backbone(self):
+    if legacy is None:
+      from tunix.rl.grpo.grpo_learner import grpo_loss_fn as grpo_loss
+      from tunix.rl import common
+      logps = common.compute_per_token_logps
+    else:
+      grpo_loss, common = legacy.load_grpo_loss()
+      namespace = dict(jax=jax, jnp=jnp, nnx=nnx)
+      # Preserve the production decorators and log-softmax/token-mask code.
+      for filename, names in (
+          ('tunix/sft/utils.py', {'build_positions_from_mask', 'make_causal_attn_mask'}),
+          ('tunix/rl/common.py', {'make_completion_mask', 'selective_log_softmax',
+                                'process_ids', 'compute_per_token_logps'}),
+      ):
+        source = ROOT / filename
+        nodes = [n for n in ast.parse(source.read_text()).body
+                 if isinstance(n, ast.FunctionDef) and n.name in names]
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), 'exec'), namespace)
+      logps = namespace['compute_per_token_logps']
+
+    class Transformer(nnx.Module):
+      def __init__(self):
+        self.embedding = nnx.Param(jnp.arange(12, dtype=jnp.float32).reshape(6, 2) / 10)
+        self.lora = nnx.LoRAParam(jnp.array([.4, -.2]))
+
+      def __call__(self, tokens, **kwargs):
+        del kwargs
+        hidden = self.embedding[...][tokens] * self.lora[...]
+        return hidden @ self.embedding[...].T, None
+
+    config = SimpleNamespace(beta=.08, epsilon=.2, loss_algo='grpo',
+                             loss_agg_mode='sequence-mean-token-mean')
+    tokens = jnp.tile(jnp.array([[2, 3, 0], [3, 2, 4]]), (8, 1))
+    example = Example(tokens, tokens != 0, jnp.ones((16, 2), jnp.int32),
+                      jnp.linspace(-1., 1., 16), jnp.full((16, 3), -1.5),
+                      jnp.full((16, 3), -1.7))
+
+    def loss(model, train_example):
+      return grpo_loss(model, train_example, config, 0, 1)
+
+    model = Transformer()
+    trainer, _ = make_trainer(model, beta=0, fraction='0.1')
+    trainer._lora_enabled, trainer.loss_fn = True, loss
+    trainer.gen_model_input_fn = lambda x: {'train_example': x}
+    optimizer = nnx.Optimizer(model, optax.adamw(.001), wrt=nnx.LoRAParam)
+    optimizer.sage = sage.SageState(nnx.to_pure_dict(nnx.state(model, nnx.LoRAParam)))
+    with mock.patch.object(common, 'compute_per_token_logps', logps):
+      gradient = nnx.grad(loss, argnums=nnx.DiffState(0, nnx.LoRAParam), has_aux=True)
+      expected = dtv.alignment_scores(jax.vmap(gradient, in_axes=(None, 0))(model, example)[0])
+      before = model.embedding[...].copy()
+      step = nnx.jit(trainer._train_step, donate_argnames=('optimizer',))
+      step.lower(model, optimizer, example).compile()
+      _, aux = step(model, optimizer, example)
+    np.testing.assert_allclose(aux['sage_scores'], expected, rtol=2e-5, atol=1e-7)
+    np.testing.assert_array_equal(model.embedding[...], before)
+    self.assertEqual(int(aux['sage_ema_step']), 1)
+
   def test_logical_batch_across_separate_calls(self):
     model, oracle = Model(), Model()
     trainer, optimizer = make_trainer(model)

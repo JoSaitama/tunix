@@ -100,6 +100,14 @@ Flax, autodiff, JIT and Optax. It also executes the production GRPO loss and KL
 formula with a tiny forward model. It does not exercise full Gemma loading,
 TPU compilation or the complete production training loop.
 
+The nested-forward regression also preserves the production
+`compute_per_token_logps` and its NNX JIT decorators with a tiny frozen backbone
+and trainable LoRA. A separate nested-JIT case checks TFLOPs lowering, donated
+optimizer buffers and three scheduled updates. The functional gradient wrapper
+passes array leaves and reconstructs both trainable and frozen NNX state within
+the active JAX trace. Capturing frozen live `Param` objects from an outer trace
+caused the first-step `TraceContextError` in the initial SAGE release.
+
 ## Server commands for later execution
 
 Run in the repository root using the original Python environment. The environment

@@ -165,16 +165,25 @@ class SageTrainer(rl_trainer.Trainer):
       return self.loss_fn(model, **item) if isinstance(item, dict) else self.loss_fn(model, item)
 
     graphdef, trainable, frozen = nnx.split(model, wrt, ...)
+    trainable_structure = jax.tree.structure(trainable)
+    frozen_structure = jax.tree.structure(frozen)
+    trainable_arrays = tuple(jax.tree.leaves(trainable))
+    frozen_arrays = tuple(jax.tree.leaves(frozen))
 
-    def functional_loss(parameters, item):
-      return sample_loss(nnx.merge(graphdef, parameters, frozen), item)
+    def functional_loss(parameter_arrays, backbone_arrays, item):
+      # Raw JAX transforms must capture arrays, not live NNX Variables. Rebuild
+      # both states inside this trace so nested nnx.jit model forwards can
+      # merge their state without mutating a Param created in an outer trace.
+      parameter_state = jax.tree.unflatten(trainable_structure, parameter_arrays)
+      backbone_state = jax.tree.unflatten(frozen_structure, backbone_arrays)
+      return sample_loss(nnx.merge(graphdef, parameter_state, backbone_state), item)
 
     grad_fn = jax.value_and_grad(functional_loss, has_aux=True)
 
     def sample(i):
       item = jax.tree.map(lambda x: jax.lax.dynamic_slice_in_dim(x, i, 1, axis=0), inputs)
-      (loss, aux), gradient = grad_fn(trainable, item)
-      return loss, aux, nnx.to_pure_dict(gradient)
+      (loss, aux), gradient = grad_fn(trainable_arrays, frozen_arrays, item)
+      return loss, aux, nnx.to_pure_dict(jax.tree.unflatten(trainable_structure, gradient))
 
     # Obtain the aux structure without another executed forward pass.
     loss_shape, aux_shape, _ = jax.eval_shape(lambda: sample(0))
@@ -235,8 +244,8 @@ class SageTrainer(rl_trainer.Trainer):
 
     def ordinary_pass():
       # Preserve the original batch differentiation when no editing is needed.
-      (_, _), gradient = grad_fn(trainable, inputs)
-      return nnx.to_pure_dict(gradient)
+      (_, _), gradient = grad_fn(trainable_arrays, frozen_arrays, inputs)
+      return nnx.to_pure_dict(jax.tree.unflatten(trainable_structure, gradient))
 
     direction = jax.lax.cond(jnp.any(selected) | ~jnp.all(valid), signed_pass, ordinary_pass)
     loss = jnp.sum(weights * losses) / update_denominator

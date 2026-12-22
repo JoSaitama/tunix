@@ -14121,3 +14121,12 @@ This file tracks engineering changes made in this repository.
 - 改动范围与文件：本次无训练代码新增，仅更新 `develop.md`，提交已验证的 SAGE 实现、测试、启动脚本和相关算法文档。其余 rebuttal 文件保留工作区改动。
 - 启动口径：按前文主验证条件准备 seed21、Mismatch-20%、beta_EMA=0.5、固定 batch fraction=0.1、frequency=1 的单 worker 四芯片命令，原691次更新、768生成上限和完整pre/post评估，checkpoint及模型导出关闭。16条有效completion的最近偶数配额为2，实际编辑数受有限负分候选数量限制。
 - 验证：复核 SAGE 14项与旧DTV回归31项通过的本地日志；Ruff E9/F、两个launcher及服务器命令的bash -n、git diff --check通过。本次提交推送结果以Git输出为准，未执行服务器拉取或训练。
+
+- 五 seed 跟进：无代码改动，仅更新 `develop.md`。核对 SAGE 经 run_dtv_flip.sh 调用同一个 run_grpo_gemma.sh，数据、Gemma、LoRA、采样、KL、AdamW与评估使用当前旧版DTV flip配置。确认五seed集合为5/0/13/21/42，并按用户要求提供该顺序的串行队列；条件继续用上一条Mismatch-20%，beta_EMA=0.5、batch比例0.1、frequency=1。模拟核对顺序与参数，以及seed13失败时队列退出码7并停止。`bash -n`、模拟队列和 `git diff --check -- develop.md` 通过。SAGE实现提交2b7400a已推送，队列未在服务器执行。
+
+## 2026-12-22 — 修复 SAGE 冻结 backbone 的跨 trace 状态错误
+
+- 现象与原因：服务器 pre-train 为623/1319，首次 actor lowering/求导报 `Cannot mutate Param from a different trace level`。SAGE 原 functional_loss 捕获了外层冻结NNX Param对象，生产 compute_per_token_logps 的嵌套NNX JIT在内层回写状态触发trace检查。先前tiny forward测试未覆盖该冻结状态与嵌套JIT组合。
+- 修改文件：`tunix/rl/sage_trainer.py`、`tests/rl/sage_trainer_test.py`、`docs/sage.md`、`develop.md`。改用可训练及冻结状态的纯数组叶子作为functional gradient输入，并在当前trace内重建两部分NNX状态；EMA、loss、预算及编辑公式沿用已有实现。
+- 验证：新增最小重现测试在修复前触发同样TraceContextError。修复后，SAGE16项分别在Flax0.12.5和0.12.6、JAX0.8.1/Optax0.2.8的四CPU隔离模式通过，覆盖实际production logps/GRPO loss/NNX JIT装饰器、小型冻结backbone+LoRA、首次lowering、optimizer donation与连续三步。原DTV回归31项通过，Ruff E9/F、语法及git diff --check通过。
+- 待办：推送该修复后由用户在原服务器环境执行三步smoke，再重启五seed队列。真实Gemma/TPU运行仍待确认，本地未访问TPU。
