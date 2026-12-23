@@ -139,3 +139,52 @@ before drawing conclusions about training benefits.
 The `--checkpoint-root` argument is accepted for compatibility but SAGE does
 not create or restore training checkpoints there. Run directories contain logs,
 metrics and decisions. Actual server execution is deferred to the user.
+
+## Read-only investigation of completed runs
+
+The standalone audit command reads existing artifacts without loading Gemma or
+using TPU devices. It accepts multiple run directories and writes one report.
+It uses the standard library for decisions and exported results; TensorBoard
+events are read when the existing environment has the `tensorboard` package.
+
+```bash
+.venv_jax081/bin/python my_example/rebuttal/inspect_sage_run.py \
+  --run logs/REPLACE_WITH_COMPLETED_SEED21_RUN \
+  --run logs/REPLACE_WITH_COMPLETED_SEED42_RUN \
+  --output /tmp/sage_completed_runs_audit.json
+```
+
+For each decisions file, inspect `observed_updates`, `configuration`,
+`invariant_violation_count`, `actual_edit_fraction`, the raw/reference norm peaks
+and `most_opposed_batches`. The checks cover EMA counter progression, editing
+frequency, nearest-even quota, finite-negative ranking, weights and cumulative
+counts. The mean-gradient/reference cosine is reconstructed from the sum of
+valid sample scores and their logged norms. This requires finite scores and
+nonzero norms. It does not reconstruct the individual gradient vectors.
+
+Correlate those steps with the exact TensorBoard `actor/train/kl`,
+`actor/train/loss`, `actor/train/sage_raw_loss`, completion lengths and validation
+rewards. The progress display shows aggregated metrics and cannot identify an
+isolated step's KL spike. Keep `nohup.log`, `git_commit`, `exit_code`, `results/`
+JSONL/CSV/JSON and the TensorBoard event files. Model weights, checkpoints, the
+virtual environment and `.env` credentials are unnecessary for this report.
+
+The additional eight-update explicit-gradient oracle compares flip and filter
+at frequencies 1 and 2, including a temporary KL-gradient spike. It checks raw
+EMA, scores, selected weights, parameters and Adam state against independently
+formed per-sample gradients. It passes on the local tiny CPU model. This does
+not verify numerical equivalence on a real Gemma rollout.
+
+Two implementation differences remain relevant when interpreting an EMA versus
+legacy DTV comparison. Beta zero uses the legacy gradient dtype for score
+multiplication/reduction, whereas positive beta uses FP32 scores. Streaming
+singleton differentiation and FP32 accumulation also differ from the legacy
+vectorized path. On a fixed Gemma rollout, compare the sample gradients, scores,
+selected indices and optimizer update before claiming that EMA is the only
+effective difference. No production training behavior was changed by this audit.
+
+An EMA reference can disagree with the current raw mean, and a large raw KL
+gradient enters EMA before optimizer clipping. Flipping a negative-score sample
+improves alignment with the chosen reference; this alone does not guarantee
+alignment with the current batch mean or improved held-out accuracy. A bad
+training result therefore requires diagnostics beyond checking the recurrence.

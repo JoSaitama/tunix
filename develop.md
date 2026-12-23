@@ -14130,3 +14130,35 @@ This file tracks engineering changes made in this repository.
 - 修改文件：`tunix/rl/sage_trainer.py`、`tests/rl/sage_trainer_test.py`、`docs/sage.md`、`develop.md`。改用可训练及冻结状态的纯数组叶子作为functional gradient输入，并在当前trace内重建两部分NNX状态；EMA、loss、预算及编辑公式沿用已有实现。
 - 验证：新增最小重现测试在修复前触发同样TraceContextError。修复后，SAGE16项分别在Flax0.12.5和0.12.6、JAX0.8.1/Optax0.2.8的四CPU隔离模式通过，覆盖实际production logps/GRPO loss/NNX JIT装饰器、小型冻结backbone+LoRA、首次lowering、optimizer donation与连续三步。原DTV回归31项通过，Ruff E9/F、语法及git diff --check通过。
 - 待办：推送该修复后由用户在原服务器环境执行三步smoke，再重启五seed队列。真实Gemma/TPU运行仍待确认，本地未访问TPU。
+
+- 服务器拉取冲突核对：无代码改动，仅更新 `develop.md`。按用户清单逐项检查，本地9个modified路径与54个服务器untracked路径均存在，全部已纳入HEAD 8a3aa8a且这些路径本地无未提交改动。服务器基点4d662c2跟踪上述9个路径、未跟踪上述54个路径，并且是8a3aa8a祖先。冲突符合旧Git基点配合后续源码复制的状态，具体服务器本地差异内容尚未读取。Python逐路径检查、git ls-tree/status/merge-base及git diff --check通过。
+
+- 直接对齐远端：无代码改动，仅更新 `develop.md`。用户选择直接使用Git内容，提供服务器原目录fetch并reset --hard FETCH_HEAD的命令，覆盖tracked修改及妨碍写入的同路径untracked文件。远端树未跟踪data/logs/venv路径，临时Git仓库验证该场景下这些无关目录保留。未在用户服务器或本地项目执行reset；git diff --check通过。
+
+- reset权限跟进：无代码改动，仅更新 `develop.md`。附件确认fetch成功、reset因源码目录创建/删除权限失败并中止，不能据此认为源码已对齐。提供修复当前项目顶层、.git和报错涉及的my_example/tunix/tests/docs目录所有权与owner写权限，再重新fetch/reset的命令；logs只调整顶层，以便创建新run。脚本bash -n和git diff --check通过，远端权限和reset结果待用户执行。
+
+- 五seed启动静默退出跟进：无代码改动，仅更新 `develop.md`。用户输出确认服务器位于for_GRPO_8kBaseline且pull成功。核实2b7400a为8a3aa8a祖先，旧命令后续test检查可能因venv/数据不可访问静默退出。提供显示HEAD、修复祖先、Python路径权限/符号链接、数据访问和实际包版本的只读命令。bash -n和git diff --check通过，真实退出位置待服务器诊断输出确认。
+
+- venv权限定位：无代码改动，仅更新 `develop.md`。namei确认venv解释器指向SA家目录内的 `dtv-cpython31115.1dqMni/python/bin/python3.11`，该运行时父目录0700阻止Jason访问。提供只为该Python运行时增加遍历/读取执行权限，并将项目venv归属当前账号的命令，随后检查Python与JAX/Flax/Optax导入。bash -n和git diff --check通过；未在服务器改权限或执行训练。
+
+## 2026-12-23 — 审计 SAGE EMA Flip 五seed退化与历史环境线索
+
+- 改动范围与文件：无代码改动，仅更新 `develop.md`。按用户指定顺序0/5/13/21/42读取五组pre/post JSON，post正确数为512/631/709/464/704，总题数均1319，pre均623。重算准确率38.8173/47.8393/53.7528/35.1782/53.3738%，五seed均值45.7923%、样本标准差8.4609个百分点，较pre平均低1.4405个百分点。
+- 历史核对：原始附件确认2026-11-17异常run位于ziao1 v5p-16 worker0（t1v-n-a9c72b46-w-0），Flax0.12.5/Optax0.2.6；正常Eric v5p-8（t1v-n-24d57121-w-0）为0.12.6/0.2.8。JAX/JAXlib0.8.1与libtpu0.0.30一致。旧Clean DTV filter seed21测试分别128/1319与754/1319。迁移到ziao1 worker1后仅有已核对的早期轨迹，不能用历史记录确认本轮实际包版本或单包根因。
+
+- 补充核对：无代码改动，仅更新本日志。原始附件核实上述主机/版本组合；五seed按用户明确的0/5/13/21/42顺序映射到worker0/0/0/1/1。worker0均值46.8031%、worker1均值44.2760%，两组seed不同，不能据此估计worker效应。代码中beta0评分会把reference转回梯度dtype，beta0.5使用FP32内积；属于需量化的评分精度差异。提供两worker只读环境及源码哈希检查命令，bash -n通过。未修改算法或访问TPU。
+
+- 环境检查回传：无代码改动，仅更新 `develop.md`。用户输出确认worker0为Python3.11.13/Flax0.12.5/Optax0.2.6，worker1为3.11.15/0.12.6/0.2.8，JAX/JAXlib0.8.1、libtpu0.0.30、Qwix0.1.8、Grain0.2.18相同。两端HEAD均8a3aa8a，SAGE/model/train三文件SHA256与本地一致。五seed来自两个不同环境，worker1自身仍有seed21低分与seed42较高分，不能把全部退化归因于旧环境。回传末尾command-not-found由把终端提示符/输出当命令粘贴导致，版本查询本身已成功。下一步仍需实际run日志、决策和逐步KL来定位退化与比较实现；本次未更换服务器依赖或重训。哈希断言与git diff --check通过。
+- 代码复核：EMA更新、偏差校正、当前batch纳入、负分稳定选择和full-gradient flip公式符合当前定义。SAGE还采用流式FP32归约；beta0评分保留旧dtype，beta0.5用FP32内积，两路径第一步数学reference相同而数值精度不同。真实Gemma固定rollout上的beta0与旧DTV等价尚未验证。旧评估器独立判定数值正确及完整格式，seed13准确率高于格式率符合代码行为。
+- 验证与限制：标准库复算全部计数、差值和样本标准差，读取历史原始附件并逐函数核对，git diff --check通过。本轮只有最终JSON，本地未提供对应SAGE原始run，因此无法定位退化开始步、KL尖峰、实际编辑比例、EMA/reference范数或实际环境。若沿用上轮队列，本轮条件是Mismatch-20%，历史Clean filter结果只作为环境诊断线索。
+
+## 2026-12-23 — SAGE 多步独立梯度复核与只读运行诊断
+
+- 改动范围：未修改训练算法或启动配置。新增只读运行检查工具，补充多步独立梯度 oracle 和诊断说明。用户正在 worker1 重跑0/5/13，本次未访问TPU、调整依赖、重启或中止任务。
+- 修改文件：新增 `my_example/rebuttal/inspect_sage_run.py`、`tests/my_example/inspect_sage_run_test.py`；更新 `tests/rl/sage_trainer_test.py`、`docs/sage.md`、`develop.md`。
+- 核查结果：当前实现按原始full policy+KL逐条梯度形成FP32均值，每次逻辑更新推进一次未校正EMA和计数，偏差校正后共用reference；有限负分稳定排序、flip权重-1、原有效数分母、一次原优化器更新符合约定。流式单条求导/FP32归约与旧vmap归约有数值差异，beta0与正beta评分乘积/reduction精度也不同，真实Gemma固定rollout控制仍未验证。EMA保留裁剪前KL梯度；EMA与当前batch均值可冲突，属于需日志判断的算法机制，不据此认定实现错误。
+- 工具读取：nohup/config及环境摘要、decision JSONL、完整评测JSON、验证reward CSV、可选TensorBoard事件；校验计数、frequency相位、配额、负分排序、符号和累计编辑比例，汇总梯度/reference范数峰值、由score重建的均值-reference余弦和逐步KL/loss。无模型加载和TPU初始化。无需复制venv、权重、checkpoint或.env。
+- 验证：四CPU隔离模式SAGE17项通过，新增8步×flip/filter×frequency1/2显式逐条梯度对照，包含KL尖峰、AdamW和裁剪，核对EMA、score、权重、参数和Adam状态。命令 `TUNIX_SAGE_TEST_ISOLATED=1 JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=4 /private/tmp/tunix-sage-venv/bin/python -m unittest discover -s tests/rl -p sage_trainer_test.py`。检查工具标准库4项测试、Ruff E9/F、git diff --check通过；补充3步真实SageTrainer JSONL写出与检查工具端到端联调，读取3条、违规0条，均值-reference余弦约0.99999999。非有限保护测试会按预期打印callback错误，测试整体通过。
+- 限制/待办：现有SAGE完整原始run尚未提供，不能定位seed21/42的首次异常步或证明其故障原因。用户已给出的worker1 seed42 post=704/1319=53.3738%，高于pre=623/1319；若问题指中途loss或相对匹配DTV退化，需要对应轨迹和基线。tiny CPU测试通过不代表真实Gemma/TPU数值一致或方法收益得到验证。
+
+- 提交推送跟进：用户授权上传本次检查工具。提交范围为上述五个诊断/测试/文档文件，训练实现未修改，其他rebuttal文件不包含。检查工具4项测试、Ruff E9/F和git diff --check再次通过。服务器读取命令通过bash -n及模拟目录端到端测试，自动选取已完成1319题post-eval且匹配SAGE flip/beta0.5/固定batch0.1/frequency1的seed21、42，排除未完成run及queue；多目录匹配时停止并提示。输出独立时间戳JSON报告，不启动模型或修改原结果。真实worker1读取待用户执行，提交推送结果以Git输出为准。

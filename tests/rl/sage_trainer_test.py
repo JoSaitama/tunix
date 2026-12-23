@@ -110,6 +110,46 @@ class SageTest(unittest.TestCase):
       np.testing.assert_allclose(reference, r, rtol=1e-6)
       self.assertEqual(moment.dtype, jnp.float32)
 
+  def test_multistep_ema_flip_filter_against_explicit_gradient_oracle(self):
+    for filter_only in (False, True):
+      for frequency in (1, 2):
+        model, oracle = Model(), Model()
+        trainer, _ = make_trainer(model, filter_only=filter_only, frequency=frequency)
+        transformation = optax.chain(optax.clip_by_global_norm(.1),
+                                      optax.adamw(.001, weight_decay=.1))
+        optimizer = nnx.Optimizer(model, transformation, wrt=nnx.Param)
+        optimizer.sage = sage.SageState(nnx.to_pure_dict(nnx.state(model, nnx.Param)))
+        expected_optimizer = nnx.Optimizer(oracle, transformation, wrt=nnx.Param)
+        expected_moment = jnp.zeros(2)
+        step = nnx.jit(trainer._train_step)
+        for update in range(1, 9):
+          data = batch()
+          data['x'] = data['x'] * (1 + update / 9)
+          data['kl'] = data['kl'] * (30 if update == 4 else update)
+          gradient = nnx.grad(loss_fn, argnums=nnx.DiffState(0, nnx.Param), has_aux=True)
+          g = jax.vmap(gradient, in_axes=(None, 0, 0))(
+              oracle, data['x'], data['kl'])[0]['weight'][...]
+          expected_moment = .5 * expected_moment + .5 * jnp.mean(g, axis=0)
+          reference = expected_moment / (1 - .5**update)
+          scores = jnp.sum(g * reference, axis=1)
+          active = (update - 1) % frequency == 0
+          selected = sorted((i for i in range(4) if float(scores[i]) < 0),
+                            key=lambda i: (float(scores[i]), i))[:2] if active else []
+          weights = jnp.ones(4).at[jnp.asarray(selected, jnp.int32)].set(0 if filter_only else -1)
+          denominator = max(4 - len(selected), 1) if filter_only else 4
+          direction = nnx.state(oracle, nnx.Param)
+          nnx.replace_by_pure_dict(direction, {'weight': jnp.sum(g * weights[:, None], axis=0) / denominator})
+          expected_optimizer.update(oracle, direction)
+          _, aux = step(model, optimizer, data)
+          np.testing.assert_allclose(aux['sage_scores'], scores if active else 0, rtol=2e-5, atol=2e-6)
+          np.testing.assert_array_equal(aux['sage_weights'], weights)
+          self.assertEqual(int(optimizer.sage.count[...]), update)
+          np.testing.assert_allclose(optimizer.sage.moment.get_value()['weight'], expected_moment,
+                                     rtol=2e-5, atol=2e-6)
+          np.testing.assert_allclose(model.weight[...], oracle.weight[...], rtol=2e-5, atol=2e-6)
+          assert_trees(self, nnx.to_pure_dict(nnx.state(optimizer.opt_state)),
+                       nnx.to_pure_dict(nnx.state(expected_optimizer.opt_state)), rtol=2e-5, atol=2e-7)
+
   def test_beta_zero_matches_old_dtv_and_adam(self):
     for filter_only in (False, True):
       for dtype in (jnp.float32, jnp.bfloat16):
