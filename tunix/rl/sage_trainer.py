@@ -1,4 +1,4 @@
-"""Batch SAGE reference with streaming full-loss gradients and fresh-run state."""
+"""Batch or group-conditioned SAGE reference with streaming full-loss gradients and fresh-run state."""
 
 from __future__ import annotations
 
@@ -15,10 +15,19 @@ from tunix.rl import dtv_flip_trainer as dtv
 from tunix.rl import trainer as rl_trainer
 
 
+def validate_ema_type(ema_type, num_generations):
+  if ema_type not in ('batch', 'group'):
+    raise ValueError('TUNIX_SAGE_EMA_TYPE must be batch or group.')
+  if ema_type == 'group' and num_generations < 2:
+    raise ValueError('Group EMA requires at least two completions per prompt.')
+
+
 def configuration_from_environment(environ):
   config = dtv.configuration_from_environment(environ)
   if config['scope'] != 'batch' or config['loo'] or config['random_flip_seed'] is not None:
     raise ValueError('SAGE requires batch full-loss scoring without LOO or random flip.')
+  ema_type = environ.get('TUNIX_SAGE_EMA_TYPE', 'batch')
+  validate_ema_type(ema_type, config['num_generations'])
   beta = float(environ.get('TUNIX_SAGE_EMA_BETA', '0.5'))
   if not math.isfinite(beta) or not 0 <= beta < 1:
     raise ValueError('TUNIX_SAGE_EMA_BETA must be finite and in [0, 1).')
@@ -26,6 +35,7 @@ def configuration_from_environment(environ):
   if budget not in ('fraction', 'all-negative'):
     raise ValueError('TUNIX_SAGE_BUDGET must be fraction or all-negative.')
   return dict(
+      ema_type=ema_type, num_generations=config['num_generations'],
       ema_beta=beta, budget=budget, filter_only=config['filter_only'],
       batch_flip_fraction=config['batch_flip_fraction'],
       max_flip_fraction=config['max_flip_fraction'], frequency=config['frequency'],
@@ -94,7 +104,10 @@ class SageTrainer(rl_trainer.Trainer):
 
   def __init__(self, *args, ema_beta=0.5, budget='fraction', filter_only=False,
                batch_flip_fraction=None, max_flip_fraction='0.1', frequency=1,
-               decisions_path=None, **kwargs):
+               decisions_path=None, ema_type='batch', num_generations=0, **kwargs):
+    validate_ema_type(ema_type, num_generations)
+    self.ema_type = ema_type
+    self.num_generations = num_generations
     if not math.isfinite(ema_beta) or not 0 <= ema_beta < 1:
       raise ValueError('SAGE EMA beta must be finite and in [0, 1).')
     if budget not in ('fraction', 'all-negative'):
@@ -198,13 +211,63 @@ class SageTrainer(rl_trainer.Trainer):
       loss, aux, g = valid_sample(i)
       return jax.tree.map(lambda s, x: s + x.astype(jnp.float32), total, g), (loss, aux)
 
-    total, (losses, sample_aux) = jax.lax.scan(collect, zero, jnp.arange(n))
-    raw_mean = jax.tree.map(lambda g: g / denominator, total)
     state = optimizer.sage
-    moment, count, reference = update_reference(state.moment.get_value(), raw_mean,
-                                                state.count[...], self.ema_beta)
+    old_moment, old_count = state.moment.get_value(), state.count[...]
+    enabled = (old_count % self.frequency) == 0
+
+    def score_rows(indices, ref):
+      def score_one(_, i):
+        _, _, gradient = valid_sample(i)
+        score = score_gradient(gradient, ref, legacy_dtype=self.ema_beta == 0)
+        return None, score
+
+      return jax.lax.cond(
+          enabled, lambda: jax.lax.scan(score_one, None, indices)[1].astype(jnp.float32),
+          lambda: jnp.zeros(indices.shape, dtype=jnp.float32))
+
+    layout_ok = refs_ok = jnp.bool_(True)
+    if self.ema_type == 'group':
+      size = self.num_generations
+      prompts = getattr(example, 'prompt_ids', None)
+      if n % size or prompts is None or prompts.shape[0] != n:
+        raise ValueError('Group EMA requires complete contiguous groups with prompt_ids.')
+      groups = jnp.arange(n).reshape(-1, size)
+      prompt_rows = prompts.reshape(n // size, size, -1)
+      members = valid.reshape(-1, size)
+      first = jnp.argmax(members, axis=1)
+      anchor = prompt_rows[jnp.arange(n // size), first]
+      layout_ok = jnp.all(~members | jnp.all(prompt_rows == anchor[:, None], axis=-1))
+
+      def process_group(running, indices):
+        # Preserve the flat FP32 summation order for the global history.
+        def collect_both(carry, i):
+          loss, aux, g = valid_sample(i)
+          def add(acc):
+            return jax.tree.map(lambda s, x: s + x.astype(jnp.float32), acc, g)
+          return (add(carry[0]), add(carry[1])), (loss, aux)
+
+        (running, subtotal), outputs = jax.lax.scan(collect_both, (running, zero), indices)
+        num_valid = jnp.sum(valid[indices])
+        local = jax.tree.map(lambda g: g / jnp.maximum(num_valid, 1), subtotal)
+        # Temporary reference only. All groups read the SAME pre-step history.
+        _, _, ref = update_reference(old_moment, local, old_count, self.ema_beta)
+        ref = jax.tree.map(jax.lax.stop_gradient, ref)
+        return running, (outputs, score_rows(indices, ref), tree_norm(ref), tree_finite(ref))
+
+      total, (group_outputs, grouped_scores, group_norms, ok) = jax.lax.scan(
+          process_group, zero, groups)
+      losses, sample_aux = jax.tree.map(
+          lambda x: x.reshape((n,) + x.shape[2:]), group_outputs)
+      scores = grouped_scores.reshape(n)
+      refs_ok = jnp.all(ok)
+    else:
+      total, (losses, sample_aux) = jax.lax.scan(collect, zero, jnp.arange(n))
+
+    raw_mean = jax.tree.map(lambda g: g / denominator, total)
+    moment, count, reference = update_reference(old_moment, raw_mean, old_count, self.ema_beta)
     reference = jax.tree.map(jax.lax.stop_gradient, reference)
-    enabled = (state.count[...] % self.frequency) == 0
+    if self.ema_type == 'batch':
+      scores = score_rows(jnp.arange(n), reference)
     remainder = state.remainder[...]
     if self.budget == 'all-negative':
       quota, next_remainder = population, remainder
@@ -217,14 +280,6 @@ class SageTrainer(rl_trainer.Trainer):
                                         self.denominator)
     quota = jnp.where(enabled, quota, 0)
 
-    def score_one(_, i):
-      _, _, gradient = valid_sample(i)
-      score = score_gradient(gradient, reference, legacy_dtype=self.ema_beta == 0)
-      return None, score
-
-    scores = jax.lax.cond(
-        enabled, lambda: jax.lax.scan(score_one, None, jnp.arange(n))[1].astype(jnp.float32),
-        lambda: jnp.zeros(n, dtype=jnp.float32))
     weights, selected = select_weights(scores, valid, quota, filter_only=self.filter_only)
     retained = jnp.sum(weights > 0) if self.filter_only else population
     update_denominator = jnp.maximum(retained, 1)
@@ -252,7 +307,8 @@ class SageTrainer(rl_trainer.Trainer):
     raw_loss = jnp.sum(losses) / denominator
     aux_weights = (weights > 0) if self.filter_only else valid
     aux = jax.tree.map(lambda x: jnp.sum(x * aux_weights) / update_denominator, sample_aux)
-    finite = ((population > 0) & tree_finite((losses, raw_mean, moment, reference, direction))
+    finite = (layout_ok & refs_ok & (population > 0)
+              & tree_finite((losses, raw_mean, moment, reference, direction))
               & jnp.isfinite(loss))
 
     def commit(model, optimizer):
@@ -269,9 +325,11 @@ class SageTrainer(rl_trainer.Trainer):
 
     nnx.cond(finite, commit, lambda model, optimizer: None, model, optimizer)
     def fail(_):
-      def raise_error():
+      def raise_error(aligned):
+        if not aligned:
+          raise ValueError('Group EMA found mixed prompt_ids in a completion group.')
         raise FloatingPointError('SAGE: nonfinite loss, raw/update gradient or EMA; state not advanced.')
-      jax.debug.callback(raise_error)
+      jax.debug.callback(raise_error, layout_ok)
     jax.lax.cond(finite, lambda _: None, fail, None)
     aux.update(
         skipped_samples=jnp.sum(selected) if self.filter_only else jnp.int32(0),
@@ -285,17 +343,21 @@ class SageTrainer(rl_trainer.Trainer):
         sage_cumulative_fraction=state.edited[...] / jnp.maximum(state.seen_all[...], 1),
         sage_scores=scores, sage_weights=weights, sage_valid=valid,
     )
+    if self.ema_type == 'group':
+      aux['sage_group_reference_norms'] = group_norms
     return loss, aux
 
   def _post_process_train_step(self, aux):
     scores, weights, valid = (np.asarray(aux.pop('sage_' + key))
                               for key in ('scores', 'weights', 'valid'))
+    group_norms = aux.pop('sage_group_reference_norms', None)
     if self.decisions_path:
       enabled = bool(aux['sage_enabled'])
       record = dict(
           method='sage', edit='filter' if self.filter_only else 'flip',
           ema_beta=self.ema_beta, score_objective='total', edit_application='full',
-          scope='batch', frequency=self.frequency, quota_policy=self.quota_policy,
+          scope=self.ema_type, ema_type=self.ema_type, quota_scope='batch',
+          num_generations=self.num_generations, frequency=self.frequency, quota_policy=self.quota_policy,
           budget=self.budget, configured_fraction=self.numerator / self.denominator,
           valid=valid.tolist(), selected_indices=np.flatnonzero(valid & (weights != 1)).tolist(),
           scores=[float(s) if np.isfinite(s) else None for s in scores] if enabled else None,
@@ -304,6 +366,10 @@ class SageTrainer(rl_trainer.Trainer):
           **{key: np.asarray(value).item() if np.isfinite(value) else None
              for key, value in aux.items() if key.startswith('sage_')},
       )
+      if group_norms is not None:
+        record['sage_group_reference_norms'] = [
+            float(x) if any(rows) and np.isfinite(x) else None
+            for x, rows in zip(np.asarray(group_norms), valid.reshape(-1, self.num_generations))]
       with open(self.decisions_path, 'a', encoding='utf-8') as output:
         output.write(json.dumps(record, allow_nan=False) + '\n')
     for key in aux:

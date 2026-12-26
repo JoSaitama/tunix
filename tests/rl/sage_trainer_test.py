@@ -74,6 +74,7 @@ def batch():
 
 def make_trainer(model, beta=.5, filter_only=False, fraction='0.5', frequency=1):
   trainer = object.__new__(sage.SageTrainer)
+  trainer.ema_type, trainer.num_generations = 'batch', 4
   trainer.ema_beta, trainer.budget = beta, 'fraction'
   trainer.filter_only, trainer.frequency = filter_only, frequency
   trainer.quota_policy = 'batch_nearest_even'
@@ -101,6 +102,71 @@ def assert_trees(test, left, right, **kwargs):
 
 
 class SageTest(unittest.TestCase):
+  def test_ema_type_config(self):
+    self.assertEqual(sage.configuration_from_environment({})['ema_type'], 'batch')
+    env = {'TUNIX_SAGE_EMA_TYPE': 'group', 'TUNIX_GRPO_NUM_GENERATIONS': '4'}
+    self.assertEqual(sage.configuration_from_environment(env)['num_generations'], 4)
+    for bad in ({'TUNIX_SAGE_EMA_TYPE': 'group'}, {'TUNIX_SAGE_EMA_TYPE': 'typo'}):
+      with self.assertRaises(ValueError):
+        sage.configuration_from_environment(bad)
+
+  def test_group_ema_4x4_against_independent_signed_adam(self):
+    # First group has three negative scores. The quota is shared across groups.
+    prompts = jnp.repeat(jnp.arange(4), 4)[:, None]
+    x = jnp.array([[-1., 0], [-2., 0], [-3., 0], [10., 0],
+                   [0, -1], [0, 4], [0, -2], [0, 3],
+                   [2, 2], [3, 3], [-2, -2], [1, 1],
+                   [-2, 0], [-3, 0], [1, 0], [1, 0]])
+    for beta in (.5, 0.):
+      model, oracle = Model(), Model()
+      trainer, optimizer = make_trainer(model, beta=beta, fraction='0.2', frequency=2)
+      trainer.ema_type = 'group'
+      trainer.gen_model_input_fn = lambda x: {'train_example': x}
+      trainer.loss_fn = lambda m, train_example: loss_fn(
+          m, train_example.completion_ids, train_example.advantages)
+      expected = nnx.Optimizer(oracle, optax.adamw(.001, weight_decay=.1), wrt=nnx.Param)
+      step = nnx.jit(trainer._train_step, donate_argnames=('optimizer',))
+      history = np.zeros(2)
+      for t in range(1, 6):
+        mask = jnp.arange(16) < (16 if t < 3 else 11)
+        item = Example(x + .1*t, mask[:, None], prompts, jnp.arange(16)*.02, None, None)
+        g = np.asarray(item.completion_ids + item.advantages[:, None]*oracle.weight[...])
+        g = g * np.asarray(mask[:, None])
+        counts = np.asarray(mask).reshape(4, 4).sum(1)
+        local = g.reshape(4, 4, 2).sum(1) / np.maximum(counts[:, None], 1)
+        refs = (beta*history + (1-beta)*local) / (1-beta**t)
+        scores = (g * refs.repeat(4, axis=0)).sum(1)
+        history = beta*history + (1-beta)*g.sum(0)/counts.sum()
+        quota = (4 if t < 3 else 2) if t % 2 else 0
+        chosen = np.argsort(scores, kind='stable')[:min(quota, int((scores < 0).sum()))]
+        weights = np.asarray(mask, dtype=float)
+        weights[chosen] = -1
+        def signed(m):
+          values, _ = jax.vmap(loss_fn, in_axes=(None, 0, 0))(
+              m, item.completion_ids, item.advantages)
+          return jnp.sum(values * jnp.asarray(weights)) / mask.sum()
+
+        direction = nnx.grad(signed, argnums=nnx.DiffState(0, nnx.Param))(oracle)
+        expected.update(oracle, direction)
+        _, aux = step(model, optimizer, item)
+        np.testing.assert_allclose(aux['sage_scores'], scores if t % 2 else 0, atol=3e-6)
+        np.testing.assert_array_equal(aux['sage_weights'], weights)
+        self.assertEqual(int(aux['sage_quota']), quota)
+        self.assertEqual(int(optimizer.sage.count[...]), t)
+        np.testing.assert_allclose(optimizer.sage.moment.get_value()['weight'], history, atol=1e-6)
+        np.testing.assert_allclose(model.weight[...], oracle.weight[...], atol=1e-6)
+        assert_trees(self, nnx.to_pure_dict(nnx.state(optimizer.opt_state)),
+                     nnx.to_pure_dict(nnx.state(expected.opt_state)), atol=1e-6)
+        if t == 1:
+          self.assertEqual(len(chosen), 4)
+          with tempfile.TemporaryDirectory() as folder:
+            trainer.decisions_path = str(Path(folder) / 'decisions.jsonl')
+            trainer._post_process_train_step(aux)
+            record = json.loads(Path(trainer.decisions_path).read_text())
+            self.assertEqual(record['ema_type'], 'group')
+            np.testing.assert_allclose(record['sage_group_reference_norms'],
+                                       np.linalg.norm(refs, axis=1), atol=1e-6)
+
   def test_ema_three_steps(self):
     mean = [jnp.array([1., -2.]), jnp.array([-3., 4.]), jnp.array([5., 6.])]
     moment, count = jnp.zeros(2), jnp.int32(0)
@@ -415,7 +481,17 @@ class SageTest(unittest.TestCase):
     optimizer.sage = sage.SageState(nnx.to_pure_dict(nnx.state(model, nnx.LoRAParam)))
     with mock.patch.object(common, 'compute_per_token_logps', logps):
       gradient = nnx.grad(loss, argnums=nnx.DiffState(0, nnx.LoRAParam), has_aux=True)
-      expected = dtv.alignment_scores(jax.vmap(gradient, in_axes=(None, 0))(model, example)[0])
+      grads = jax.vmap(gradient, in_axes=(None, 0))(model, example)[0]
+      expected = dtv.alignment_scores(grads)
+      group_model = Transformer()
+      group_opt = nnx.Optimizer(group_model, optax.adamw(.001), wrt=nnx.LoRAParam)
+      group_opt.sage = sage.SageState(nnx.to_pure_dict(nnx.state(group_model, nnx.LoRAParam)))
+      trainer.ema_type, trainer.ema_beta = 'group', .5
+      group_step = nnx.jit(trainer._train_step, donate_argnames=('optimizer',))
+      _, group_aux = group_step(group_model, group_opt, example)
+      np.testing.assert_allclose(group_aux['sage_scores'], dtv.alignment_scores(
+          grads, scope='group', num_generations=4), rtol=2e-5, atol=1e-7)
+      trainer.ema_type, trainer.ema_beta = 'batch', 0
       before = model.embedding[...].copy()
       step = nnx.jit(trainer._train_step, donate_argnames=('optimizer',))
       step.lower(model, optimizer, example).compile()
@@ -496,6 +572,7 @@ printf '%s\\n' "$TUNIX_SAGE" "$TUNIX_SAGE_EMA_BETA" "$TUNIX_DTV_FILTER" "$TUNIX_
                  PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ['PATH'],
                  TUNIX_MY_RESULT_DIR=str(results), TUNIX_SAGE_EMA_BETA='0',
                  TUNIX_DTV_FLIP_FREQUENCY='2', TUNIX_DTV_FLIP_BATCH_FRACTION='0.1')
+      env.pop('TUNIX_SAGE_EMA_TYPE', None)
       for edit in ('flip', 'filter'):
         run = subprocess.run(['bash', str(scripts / 'run_sage.sh'), edit],
                              env=env, text=True, capture_output=True)
@@ -503,6 +580,10 @@ printf '%s\\n' "$TUNIX_SAGE" "$TUNIX_SAGE_EMA_BETA" "$TUNIX_DTV_FILTER" "$TUNIX_
         values = (root / 'capture').read_text().splitlines()
         self.assertEqual(values[:5], ['1', '0', '1' if edit == 'filter' else '0', '2', '0.1'])
         self.assertIn('sage_' + edit + '_ema0_', values[5])
+      env['TUNIX_SAGE_EMA_TYPE'] = 'group'
+      subprocess.run(['bash', str(scripts / 'run_sage.sh'), 'flip'],
+                     env=env, text=True, capture_output=True, check=True)
+      self.assertIn('sage_flip_group_ema0_', (root / 'capture').read_text())
 
 
 if __name__ == '__main__':

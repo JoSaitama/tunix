@@ -30,6 +30,11 @@ class InspectSageRunTest(unittest.TestCase):
         self.assertEqual(result['actual_edit_fraction'], .5)
         self.assertEqual(result['most_opposed_batches'][0]['raw_mean_reference_cosine'], -.125)
 
+    def test_group_reference_does_not_imply_batch_cosine(self):
+        result = audit.summarize_decisions([dict(record(), ema_type='group')])
+        self.assertEqual(result['configuration']['ema_type'], 'group')
+        self.assertEqual(result['most_opposed_batches'], [])
+
     def test_wrong_ema_weight_and_ranking_are_reported(self):
         row = record()
         row.update(sage_ema_step=2, weights=[1]*4, selected_indices=[0, 1])

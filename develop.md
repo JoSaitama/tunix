@@ -14162,3 +14162,10 @@ This file tracks engineering changes made in this repository.
 - 限制/待办：现有SAGE完整原始run尚未提供，不能定位seed21/42的首次异常步或证明其故障原因。用户已给出的worker1 seed42 post=704/1319=53.3738%，高于pre=623/1319；若问题指中途loss或相对匹配DTV退化，需要对应轨迹和基线。tiny CPU测试通过不代表真实Gemma/TPU数值一致或方法收益得到验证。
 
 - 提交推送跟进：用户授权上传本次检查工具。提交范围为上述五个诊断/测试/文档文件，训练实现未修改，其他rebuttal文件不包含。检查工具4项测试、Ruff E9/F和git diff --check再次通过。服务器读取命令通过bash -n及模拟目录端到端测试，自动选取已完成1319题post-eval且匹配SAGE flip/beta0.5/固定batch0.1/frequency1的seed21、42，排除未完成run及queue；多目录匹配时停止并提示。输出独立时间戳JSON报告，不启动模型或修改原结果。真实worker1读取待用户执行，提交推送结果以Git输出为准。
+
+## 2026-12-26 — SAGE Group EMA 与 Mismatch-20% Flip 队列
+
+- 改动范围和文件：tunix/rl/sage_trainer.py、tunix/rl/rl_cluster.py、my_example/run_sage.sh、my_example/run_dtv_flip.sh、my_example/run_sage_mismatch20_queue.sh、my_example/rebuttal/inspect_sage_run.py、tests/rl/sage_trainer_test.py、tests/my_example/inspect_sage_run_test.py、docs/sage.md、develop.md。
+- TUNIX_SAGE_EMA_TYPE 默认 batch。group 使用同一份旧全局 moment 和当前题有效 full gradient 均值做偏差校正。验证题组、流式评分、全 batch 排序与预算，每次更新只推进一次全局历史。新增每题参考范数，组模式停用单参考余弦推断。
+- 验证：本地 CPU JAX 0.8.1、Flax 0.12.6、Optax 0.2.8，TUNIX_SAGE_TEST_ISOLATED=1 JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=4 python -m unittest discover -s tests/rl -p sage_trainer_test.py 通过 19 项。4×4 五步对照 beta=0/0.5、f2、padding、逐条分数、signed loss、Adam 和 EMA，含额外小型 GRPO/LoRA 首步测试。修正首次测试中直接写入 oracle 参数的问题。TUNIX_FLIP_TEST_ISOLATED=1 同模式 dtv_flip_trainer_test.py 31 项、python tests/my_example/inspect_sage_run_test.py 5 项、bash -n、模拟五 seed 队列与 git diff --check 通过。
+- 待办：用户在 worker0 启动正式实验。尚未验证真实 Gemma TPU 编译、显存、训练收益或实际编辑率。未改 baseline 训练流程。

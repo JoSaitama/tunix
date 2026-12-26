@@ -598,7 +598,7 @@ class RLCluster:
       from tunix.rl import sage_trainer  # pylint: disable=g-import-not-at-top
       actor_trainer_cls = sage_trainer.SageTrainer
       actor_trainer_kwargs.update(sage_trainer.configuration_from_environment(os.environ))
-      logging.info("SAGE: full-loss batch EMA reference, streaming gradients, no checkpoints: %s",
+      logging.info("SAGE: full-loss EMA reference, streaming gradients, no checkpoints: %s",
                    actor_trainer_kwargs)
     elif actor_config.use_dynamic_batch_curation and dbc_variant == "fixed_filter":
       method = os.environ.get("TUNIX_FIXED_FILTER_METHOD", "").strip().lower()

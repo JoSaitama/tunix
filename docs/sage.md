@@ -5,7 +5,7 @@ experiment. It uses the existing GRPO loss, reward/rank-reversal implementation,
 LoRA initialization, model loading, rollout, AdamW and evaluator. The method
 name in decisions is `sage`, with `edit=flip` or `edit=filter`.
 
-For each logical optimizer update, using the original valid completion gradients:
+For the default `TUNIX_SAGE_EMA_TYPE=batch`, at each logical optimizer update, using the original valid completion gradients:
 
 ```text
 g_i = grad_LoRA(existing policy loss_i + lambda_KL * existing KL_i)
@@ -15,6 +15,37 @@ u = u + 1
 reference = stop_gradient(m / (1 - beta_EMA**u))
 score_i = dot(g_i, reference)
 ```
+
+## Group-conditioned reference
+
+Set `TUNIX_SAGE_EMA_TYPE=group` to change only the scoring reference. For
+prompt p, let h be the mean full gradient of its valid consecutive completions,
+including the one being scored. At step t (starting at 1) use
+
+```text
+r[t,p] = stop_gradient((beta * m[t-1] + (1-beta) * h[t,p]) / (1-beta**t))
+```
+
+Every group reads the same previous uncorrected moment. The global moment still
+advances once per step from the unedited mean over all valid completions.
+At beta 0.5 the first reference is entirely local, the second has 2/3 current
+group weight, and the current group weight approaches 1/2. No prompt slot
+carries history across batches. The trainer checks prompt IDs within groups.
+The budget and negative-score ranking remain global. With 16 valid rows, 0.2
+and frequency 2 allow up to four flips on odd steps and zero on even steps.
+
+`sage_group_reference_norms` holds one norm per prompt (null for empty groups).
+`sage_reference_norm` always tracks the global bias-corrected EMA. The audit
+omits the score-derived batch cosine in group mode because references differ.
+
+On one v5p worker, from the repo root with the original .venv_jax081:
+
+```bash
+TUNIX_SAGE_EMA_TYPE=group bash my_example/run_sage_mismatch20_queue.sh
+```
+
+This starts the Mismatch-20% Flip queue for seeds 5, 0, 13, 21, 42. Omit the
+variable for batch EMA. Both use beta 0.5, fraction 0.2 and frequency 2.
 
 The default EMA coefficient is 0.5. It is separate from the unchanged GSM8K
 KL coefficient of 0.08 and AdamW beta1/beta2. The reference includes the current
@@ -54,7 +85,7 @@ The existing quota and editing semantics apply:
 
 The upstream learner may deliver one accumulation micro-batch per call. SAGE
 buffers these inputs until the complete logical batch is available, then uses
-one reference, one budget and one AdamW update. EMA is independent of the number
+one global history, one budget and one AdamW update. EMA is independent of the number
 of internal gradient chunks. The original logical update size is preserved.
 
 Score-only nonfinite values remain unedited (+1) and are logged as null with

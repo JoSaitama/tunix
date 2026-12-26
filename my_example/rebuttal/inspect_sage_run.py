@@ -28,7 +28,9 @@ def summarize_decisions(records):
         frequency = row['frequency']
         enabled = (position - 1) % frequency == 0
         check(bool(row['sage_enabled']) == enabled, 'frequency phase mismatch')
-        configurations.add(tuple(row.get(key) for key in (
+        ema_type = row.get('ema_type', 'batch')
+        check(ema_type in ('batch', 'group'), 'invalid EMA type')
+        configurations.add((ema_type, row.get('num_generations')) + tuple(row.get(key) for key in (
             'ema_beta', 'edit', 'frequency', 'budget', 'quota_policy', 'configured_fraction')))
         valid, weights = row['valid'], row['weights']
         check(len(weights) == len(valid), 'weights/valid shape mismatch')
@@ -65,7 +67,7 @@ def summarize_decisions(records):
             expected_selected = sorted(candidates, key=lambda i: (scores[i], i))[:quota]
             check(set(selected) == set(expected_selected), 'finite-negative ranking mismatch')
             norms = (row.get('sage_raw_mean_norm'), row.get('sage_reference_norm'))
-            if (population and all(x is not None and math.isfinite(x) and x > 0 for x in norms)
+            if (ema_type == "batch" and population and all(x is not None and math.isfinite(x) and x > 0 for x in norms)
                     and all(s is not None and math.isfinite(s) for v, s in zip(valid, scores) if v)):
                 cosine = sum(s for v, s in zip(valid, scores) if v) / (population * norms[0] * norms[1])
         else:
@@ -93,8 +95,8 @@ def summarize_decisions(records):
                                 edit_fraction=sum(r['edits'] for r in window) / max(n, 1),
                                 mean_raw_reference_cosine=statistics.mean(cosines) if cosines else None))
     return dict(observed_updates=len(records), valid_completions=seen, edited=edited,
-                configuration={k: records[0].get(k) for k in (
-                    'ema_beta', 'edit', 'frequency', 'budget', 'quota_policy', 'configured_fraction')}
+                configuration={'ema_type': records[0].get('ema_type', 'batch'), **{k: records[0].get(k) for k in (
+                    'ema_beta', 'edit', 'frequency', 'budget', 'quota_policy', 'configured_fraction')}}
                 if records else {},
                 actual_edit_fraction=edited/max(seen, 1),
                 invariant_violation_count=len(issues), first_violations=issues[:20],
