@@ -1,5 +1,37 @@
 # DTV controlled verification
 
+## Method figures (recommended)
+
+From the repository root run `bash controlled_verification/run_method.sh`.
+This CPU command creates a fresh `controlled_verification/runs/method_*/` directory.
+It tries CV_PYTHON, python3 and the project's .venv_jax081 first. If plotting
+packages are missing it uses pip to install wheels into the new run's .deps
+directory. That fallback requires package access but does not need ensurepip.
+To choose an existing environment set CV_PYTHON to its absolute Python path.
+
+The command recalculates Gaussian (30 seeds) and exactly enumerates Toy GRPO
+rank reversal at initial success probabilities 20%, 50% and 80%. These are
+initial policies, not checkpoints. The full sweep has 21 rates from 0 to 50%.
+The earlier reward-flip checks remain in unit tests only for this entry point.
+
+- `summary.csv` lists all three methods at every rate. Gaussian gain is clean
+  loss decrease. GRPO gain is the change in clean success in percentage points.
+- `geometry_audit/tradeoff/` contains Gaussian_method.png, Rank_p50_method.png,
+  six standalone panels, DTV_Tradeoff_PNG.zip and gaussian_gap.csv. The middle
+  panel compares gains with Vanilla. Gaussian shading is a paired pointwise 95%
+  t interval. At 20%, the right panel shows seed means and +/- one seed SD.
+  GRPO is exact. The left panels are single DTV examples (Gaussian seed 0 batch 0
+  and the first filtered p50 group in enumeration order). Only p50 is plotted.
+- `gaussian/seed_metrics.csv` and `toy_grpo/p*/exact.csv` contain raw measurements.
+  The audit in `geometry_audit/audit.csv` includes fixed-denominator and matched-
+  norm DTV controls. Per-sample contributions hold other samples and the original
+  denominator fixed. The gap CSV evaluates the average update separately for
+  each seed before subtracting the mean gain of its individual updates.
+- `run.log` and `exit_code` record execution. Zero indicates success, including
+  numeric cross-checks and archive verification.
+
+## Legacy diagnostic figures
+
 Run from the repository root with NumPy and Matplotlib. No model download or TPU is needed.
 
 ```sh

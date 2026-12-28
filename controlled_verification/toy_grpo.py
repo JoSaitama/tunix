@@ -163,6 +163,20 @@ def plot(folder, both, keys, title, layout):
     style.render(folder, title, panels, draw, layout=layout)
 
 
+def write_exact(percent, results):
+    folder = OUT/f"p{percent}"
+    folder.mkdir(parents=True, exist_ok=True)
+    fields = tuple(next(iter(results.values())))
+    with (folder/"exact.csv").open("w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["p_correct", "mode", "noise", "method", *fields])
+        for mode, metrics in results.items():
+            for i, rate in enumerate(style.RATES):
+                for j, name in enumerate(style.STYLES):
+                    writer.writerow([percent/100, mode, rate, name,
+                                     *(metrics[k][i, j] for k in fields)])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--success", type=int, nargs="+", default=[20, 50, 80],
@@ -179,15 +193,9 @@ def main():
             both = {mode: {k: v[i] for k, v in metrics.items()} for i, mode in enumerate(MODES)}
         else:
             both = {mode: experiment(percent, mode) for mode in MODES}
-            with (folder/"exact.csv").open("w", newline="") as f:
-                writer = csv.writer(f)
-                writer.writerow(["p_correct", "mode", "noise", "method", *both["flip"]])
-                for mode, metrics in both.items():
-                    for i, rate in enumerate(style.RATES):
-                        for j, name in enumerate(style.STYLES):
-                            writer.writerow([percent/100, mode, rate, name,
-                                             *(v[i, j] for v in metrics.values())])
-                    print(percent, mode, "20% return gain (pp)", metrics["gain"][8])
+            write_exact(percent, both)
+            for mode, metrics in both.items():
+                print(percent, mode, "20% return gain (pp)", metrics["gain"][8])
         plot(folder, both, ["cosine", "cancellation", "gain"], f"GRPO_p{percent}", args.layout)
         plot(folder, both, ["drop", "bias2", "variance"], f"GRPO_stats_p{percent}", args.layout)
 

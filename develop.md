@@ -14169,3 +14169,9 @@ This file tracks engineering changes made in this repository.
 - TUNIX_SAGE_EMA_TYPE 默认 batch。group 使用同一份旧全局 moment 和当前题有效 full gradient 均值做偏差校正。验证题组、流式评分、全 batch 排序与预算，每次更新只推进一次全局历史。新增每题参考范数，组模式停用单参考余弦推断。
 - 验证：本地 CPU JAX 0.8.1、Flax 0.12.6、Optax 0.2.8，TUNIX_SAGE_TEST_ISOLATED=1 JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=4 python -m unittest discover -s tests/rl -p sage_trainer_test.py 通过 19 项。4×4 五步对照 beta=0/0.5、f2、padding、逐条分数、signed loss、Adam 和 EMA，含额外小型 GRPO/LoRA 首步测试。修正首次测试中直接写入 oracle 参数的问题。TUNIX_FLIP_TEST_ISOLATED=1 同模式 dtv_flip_trainer_test.py 31 项、python tests/my_example/inspect_sage_run_test.py 5 项、bash -n、模拟五 seed 队列与 git diff --check 通过。
 - 待办：用户在 worker0 启动正式实验。尚未验证真实 Gemma TPU 编译、显存、训练收益或实际编辑率。未改 baseline 训练流程。
+
+## 2026-12-28 — Gaussian 与 Toy GRPO 的 Method 复现入口
+
+- 新增 controlled_verification 下的 run_method.sh、method_run.py、gain_tradeoff.py、geometry_audit.py、geometry_figures.py、matched_verification.py，更新 toy_grpo.py、README.md 和根目录 develop.md。按独立运行目录汇总 Gaussian 30 seeds 和 Toy GRPO p20/p50/p80 rank reversal，输出 2 张三联图和 6 张单图。训练和旧版诊断入口保持原逻辑。
+- 本地验证：bash -n controlled_verification/run_method.sh，指定 CV_PYTHON 后执行 bash controlled_verification/run_method.sh。4 项单元测试、数值交叉检查和 8 张 PNG 的 ZIP、尺寸与 DPI 检查通过。20% Gaussian 的三组 gain 为 0.103398、0.168759、0.172212，p50 的三组 gain 为 0.587127、0.548080、0.594939 pp。
+- 限制：仅 p50 绘制 GRPO 图，三档均保留原始数据。服务器尚未运行，缺少本地依赖时需要可用的 pip 和软件包源。不使用 TPU。
