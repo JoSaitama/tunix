@@ -1,0 +1,5 @@
+/gaussian_preview/
+/results/
+/*.zip
+/__pycache__/
+/runs/

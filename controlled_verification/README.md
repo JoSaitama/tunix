@@ -1,0 +1,59 @@
+# DTV controlled verification
+
+Run from the repository root with NumPy and Matplotlib. No model download or TPU is needed.
+
+```sh
+python3 -m controlled_verification.gaussian_preview
+python3 -m controlled_verification.toy_grpo --success 20 50 80
+python3 -m unittest controlled_verification.test_toy_grpo
+```
+
+The PNGs under `results/` use the diagnostic script's 5.9 by 5.2 inch panels at 300 dpi, axes height/width 0.90. Each experiment exports both individual panels and a tiled layout. The earlier wide Gaussian pilot stays separate.
+
+Both pilots compare one update from a fixed state. Vanilla takes the full mean. DTV retains nonnegative inner products with the group mean. DTV-Loo excludes the sample itself from the reference. Random retains the same number as DTV within each group. All methods normalize by the retained count. Alignment averages cosine with the clean gradient over nonzero updates. Cancellation is one minus the norm of the sum divided by the sum of individual norms, conditional on nonzero total individual norm. Zero updates still count toward gain and estimator moments. Squared bias and variance refer to the clean gradient and the trace of the covariance, respectively.
+
+## Gaussian
+
+At zero initialization, the signed feature vector follows a 2D Gaussian with mean (2, 2) and standard deviation 2.5 per coordinate. Each of 30 seeds generates 10,000 samples in batches of 16. Symmetric noise flips their labels. The clean loss decrease uses 40-node Gauss-Hermite quadrature after one SGD step of size 0.1. Shading shows pointwise 95% t intervals over seeds. The geometry plot uses the first batch of seed 0 at 20% noise. Empty Loo sets yield zero updates. The seed table retains the earlier pilot's convention of conditioning cancellation on active updates (exact cancellation of nonzero continuous gradients has probability zero).
+
+## Toy GRPO
+
+Each draw consists of four ordered actions from a single context. Two actions are correct. The initial probability of success is split equally within each reward class. The top row enumerates independent binary reward flips and the bottom row mixes unchanged groups with stable within-group reward rank reversal. The latter uses the probability of selecting a group, so tied rewards can leave outcomes unchanged. Random subset selection is integrated exactly. No Monte Carlo confidence intervals apply.
+
+Advantages use all four observed rewards, sample standard deviation plus 1e-4, and stay fixed after filtering. The score threshold includes zero. Loo falls back to the first maximal score if all cross terms are negative, matching 25% minimum retention for groups of four. The clean success change after one policy-gradient ascent step of size 0.1 is measured in percentage points. This toy omits KL, clipping and optimizer history. It does not estimate long-run training performance.
+
+Each `exact.csv` also reports selection bias norm versus the noisy Vanilla mean, projection of the expected update onto the clean policy gradient, MSE, zero-update probability, fallback rate, and fraction of groups with effective feedback changes. Rate columns use fractions. Only the statistics plot scales squared bias by 1,000.
+
+## Revise a figure without re-running the experiment
+
+The default layout is `both`. Use `--layout single` for independent figures with
+their own legend or `--layout combined` to regenerate just the multi-panel sheets.
+The geometry panel uses the saved `geometry_data.npz` from the Gaussian run.
+The other panels load their measurements from the CSV files. Initial success
+percentages are encoded in the GRPO folder names and in exported filenames.
+
+```sh
+python3 -m controlled_verification.gaussian_preview --plot-only --layout single
+python3 -m controlled_verification.toy_grpo --plot-only --layout single --success 20 50 80
+python3 -m controlled_verification.pack_png
+```
+
+Packaging verifies PNG dimensions and DPI with Pillow and creates separate
+single and combined ZIPs. Regenerate both layouts before packaging if you
+change the data. Each single chart is rendered independently at 1770 by 1560.
+
+## CPU runner
+
+From the repo root, run `bash controlled_verification/run_cpu.sh` locally or
+`bash controlled_verification/run_cpu.sh --ssh HOST` for a configured SSH
+host with an existing `~/Project_8k/tunix` directory. The SSH form streams only
+the named sources from the local working tree to a new timestamped
+`controlled_verification/runs/` subdirectory. It leaves the checkout,
+environment and active training jobs alone. The worker uses its existing
+`.venv_jax081` or system Python if the plotting dependencies are available.
+Otherwise it creates a run-local environment using python3-venv and pip.
+That fallback requires package access. No TPU runtime or model is used.
+
+The command prints the worker output directory and waits for completion.
+Check `run.log`, `sources.sha256` and `exit_code` there if disconnected.
+Exit code zero means tests, both experiments and PNG packaging succeeded.
