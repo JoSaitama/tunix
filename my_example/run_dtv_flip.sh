@@ -65,9 +65,14 @@ if [ "$FILTER" = 1 ]; then
   LABEL="dtv-filter_${SCOPE}_${QUOTA_SLUG}_${RUN_TS}"
 fi
 if [ "${TUNIX_SAGE:-0}" = 1 ]; then
+  export TUNIX_SAGE_SCORE_OBJECTIVE="${TUNIX_SAGE_SCORE_OBJECTIVE-policy}"
+  case "$TUNIX_SAGE_SCORE_OBJECTIVE" in
+    policy|total) ;;
+    *) echo 'TUNIX_SAGE_SCORE_OBJECTIVE must be policy or total' >&2; exit 2 ;;
+  esac
   EMA_SUFFIX=""
   if [ "${TUNIX_SAGE_EMA_TYPE:-batch}" = group ]; then EMA_SUFFIX="_group"; fi
-  LABEL="sage_$([ "$FILTER" = 1 ] && echo filter || echo flip)${EMA_SUFFIX}_ema${TUNIX_SAGE_EMA_BETA:-0.5}_${QUOTA_SLUG}_${TUNIX_SAGE_BUDGET:-fraction}_${RUN_TS}"
+  LABEL="sage_$([ "$FILTER" = 1 ] && echo filter || echo flip)${EMA_SUFFIX}_ema${TUNIX_SAGE_EMA_BETA:-0.5}_${QUOTA_SLUG}_${TUNIX_SAGE_BUDGET:-fraction}_score${TUNIX_SAGE_SCORE_OBJECTIVE}_${RUN_TS}"
 fi
 METRICS_LOG_DIR="/tmp/content/tmp/tensorboard/${LABEL}"
 CHECKPOINT_ROOT="/tmp/content/ckpts_${LABEL}"

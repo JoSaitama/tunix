@@ -74,6 +74,7 @@ def batch():
 
 def make_trainer(model, beta=.5, filter_only=False, fraction='0.5', frequency=1):
   trainer = object.__new__(sage.SageTrainer)
+  trainer.score_objective = 'total'  # Legacy full-gradient oracles.
   trainer.ema_type, trainer.num_generations = 'batch', 4
   trainer.ema_beta, trainer.budget = beta, 'fraction'
   trainer.filter_only, trainer.frequency = filter_only, frequency
@@ -104,6 +105,11 @@ def assert_trees(test, left, right, **kwargs):
 class SageTest(unittest.TestCase):
   def test_ema_type_config(self):
     self.assertEqual(sage.configuration_from_environment({})['ema_type'], 'batch')
+    self.assertEqual(sage.configuration_from_environment({})['score_objective'], 'policy')
+    self.assertEqual(sage.configuration_from_environment(
+        {'TUNIX_SAGE_SCORE_OBJECTIVE': 'total'})['score_objective'], 'total')
+    with self.assertRaises(ValueError):
+      sage.configuration_from_environment({'TUNIX_SAGE_SCORE_OBJECTIVE': 'typo'})
     env = {'TUNIX_SAGE_EMA_TYPE': 'group', 'TUNIX_GRPO_NUM_GENERATIONS': '4'}
     self.assertEqual(sage.configuration_from_environment(env)['num_generations'], 4)
     for bad in ({'TUNIX_SAGE_EMA_TYPE': 'group'}, {'TUNIX_SAGE_EMA_TYPE': 'typo'}):
@@ -166,6 +172,132 @@ class SageTest(unittest.TestCase):
             self.assertEqual(record['ema_type'], 'group')
             np.testing.assert_allclose(record['sage_group_reference_norms'],
                                        np.linalg.norm(refs, axis=1), atol=1e-6)
+
+  def test_policy_grpo_tied_rewards_keep_kl_and_match_dtv_group_filter(self):
+    if legacy is None:
+      from tunix.rl import common, self_inf_trainer
+      from tunix.rl.grpo.grpo_learner import compute_advantages, grpo_loss_fn
+    else:
+      grpo_loss_fn, common = legacy.load_grpo_loss()
+      self_inf_trainer = legacy.ordinary
+      source = ROOT / 'tunix/rl/grpo/grpo_learner.py'
+      node = next(n for n in ast.parse(source.read_text()).body
+                  if isinstance(n, ast.FunctionDef) and n.name == 'compute_advantages')
+      node.decorator_list = []
+      namespace = dict(np=np)
+      exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), 'exec'), namespace)
+      compute_advantages = namespace['compute_advantages']
+
+    cfg = dict(epsilon=.2, loss_algo='grpo', loss_agg_mode='sequence-mean-token-mean')
+    def full(model, train_example):
+      return grpo_loss_fn(model, train_example, SimpleNamespace(beta=.08, **cfg), 0, 1)
+    def policy(model, train_example):
+      return grpo_loss_fn(model, train_example, SimpleNamespace(beta=0., **cfg), 0, 1)
+    def logps(model, completion_tokens, **kwargs):
+      return -.1 * model.weight[0] * completion_tokens - .07 * model.weight[1]
+
+    tokens = jnp.tile(jnp.array([[2, 3], [3, 4], [4, 5], [5, 6]]), (4, 1))
+    rewards = np.array([2.]*4 + [1., 2., 3., 4.]*3, dtype=np.float32)
+    adv = jnp.asarray(compute_advantages(rewards, 4))
+    np.testing.assert_array_equal(adv[:4], 0.)
+    example = Example(tokens, tokens != 0, jnp.arange(4).repeat(4)[:, None],
+                      adv, None, jnp.full(tokens.shape, -.75))
+    def prepare(model, filtering=False):
+      trainer, opt = make_trainer(model, beta=0., filter_only=filtering)
+      trainer.loss_fn = full
+      trainer.score_objective = 'policy'
+      trainer.gen_model_input_fn = lambda x: {'train_example': x}
+      with mock.patch.object(trainer, 'clear_jit_cache', create=True):
+        trainer.with_policy_score_loss_fn(policy, has_aux=True)
+      trainer.ema_type, trainer.budget = 'group', 'all-negative'
+      return trainer, opt
+
+    with mock.patch.object(common, 'compute_per_token_logps', side_effect=logps):
+      # Exercise the actual DTV masking/normalization with its policy hook.
+      dtv_model = Model()
+      dtv_opt = nnx.Optimizer(dtv_model, optax.adamw(.001, weight_decay=.1), wrt=nnx.Param)
+      old = object.__new__(self_inf_trainer.SelfInfTrainer)
+      old._lora_enabled, old._has_aux = False, True
+      old.scope, old.num_generations, old.dot_threshold = 'group', 4, 0.
+      old.gen_model_input_fn = lambda x: {'train_example': x}
+      old.loss_fn = full
+      old._with_score_loss_fn(policy, has_aux=True)
+      _, dtv_aux = old._train_step(dtv_model, dtv_opt, example)
+      self.assertGreater(int(dtv_aux['skipped_samples']), 0)
+      for filtering in (False, True):
+        model = Model()
+        trainer, opt = prepare(model, filtering)
+        grads = jax.vmap(nnx.grad(policy, argnums=nnx.DiffState(0, nnx.Param),
+                                  has_aux=True), in_axes=(None, 0))(model, example)[0]
+        scores = dtv.alignment_scores(grads, scope='group', num_generations=4)
+        loss, aux = nnx.jit(trainer._train_step)(model, opt, example)
+        np.testing.assert_allclose(aux['sage_scores'], scores, atol=1e-7)
+        np.testing.assert_array_equal(aux['sage_scores'][:4], 0.)
+        np.testing.assert_array_equal(aux['sage_weights'][:4], 1.)
+        self.assertEqual(int(aux['sage_count']), int(dtv_aux['skipped_samples']))
+        self.assertEqual(int(opt.sage.seen_all[...]), 16)
+        if filtering:
+          assert_trees(self, snapshot(model), snapshot(dtv_model), atol=1e-6)
+          assert_trees(self, snapshot(opt)['opt_state'], snapshot(dtv_opt)['opt_state'], atol=1e-6)
+        else:
+          self.assertTrue(jnp.any(aux['sage_weights'] == -1))
+          oracle = Model()
+          def signed(m):
+            values = jax.vmap(full, in_axes=(None, 0))(m, example)[0]
+            return jnp.mean(values * jnp.where(scores < 0, -1., 1.))
+          expected_loss, gradient = nnx.value_and_grad(signed)(oracle)
+          oracle_opt = nnx.Optimizer(oracle, optax.adamw(.001, weight_decay=.1), wrt=nnx.Param)
+          oracle_opt.update(oracle, gradient)
+          np.testing.assert_allclose(loss, expected_loss, atol=1e-6)
+          assert_trees(self, snapshot(opt)['opt_state'], snapshot(oracle_opt)['opt_state'], atol=1e-6)
+
+      # A completely tied batch still updates via KL with a nonzero EMA history.
+      model = Model()
+      trainer, opt = prepare(model)
+      trainer.ema_type, trainer.ema_beta = 'batch', .5
+      step = nnx.jit(trainer._train_step)
+      step(model, opt, example)
+      prev = opt.sage.moment.get_value()['weight'].copy()
+      self.assertGreater(float(jnp.linalg.norm(prev)), 0)
+      tied = example.replace(advantages=jnp.zeros_like(adv))
+      expected_loss, expected_aux = full(model, tied)
+      loss, aux = step(model, opt, tied)
+      np.testing.assert_array_equal(aux['sage_scores'], 0.)
+      np.testing.assert_array_equal(aux['sage_weights'], 1.)
+      np.testing.assert_allclose(opt.sage.moment.get_value()['weight'], .5 * prev, atol=1e-7)
+      self.assertGreater(float(loss), 0)
+      np.testing.assert_allclose(loss, expected_loss, atol=1e-7)
+      np.testing.assert_allclose(aux['kl'], expected_aux['kl'], atol=1e-6)
+
+  def test_policy_history_ignores_kl_even_between_edits(self):
+    def policy(model, x, kl):
+      return loss_fn(model, x, jnp.zeros_like(kl))
+
+    model = Model()
+    trainer, opt = make_trainer(model, frequency=2)
+    trainer.score_objective = 'policy'
+    trainer._policy_score_loss_fn = None
+    with self.assertRaisesRegex(RuntimeError, 'policy loss hook'):
+      trainer._train_step(model, opt, batch())
+    trainer._policy_score_loss_fn = policy
+    step = nnx.jit(trainer._train_step)
+    moment = np.zeros(2)
+    with tempfile.TemporaryDirectory() as folder:
+      trainer.decisions_path = str(Path(folder) / 'policy.jsonl')
+      for t, scale in enumerate([1., 2., -1.], 1):
+        b = batch()
+        b['x'] *= scale
+        b['kl'] *= 1000 if t == 2 else 1
+        moment = .5 * moment + .5 * np.mean(b['x'], axis=0)
+        scores = np.asarray(b['x']) @ moment / (1 - .5**t)
+        _, aux = step(model, opt, b)
+        np.testing.assert_allclose(aux['sage_scores'], scores if t % 2 else 0., atol=1e-6)
+        np.testing.assert_allclose(opt.sage.moment.get_value()['weight'], moment, atol=1e-6)
+        self.assertGreater(float(aux['kl']), 0)
+        trainer._post_process_train_step(aux)
+      for line in Path(trainer.decisions_path).read_text().splitlines():
+        row = json.loads(line)
+        self.assertEqual((row['score_objective'], row['edit_application']), ('policy', 'full'))
 
   def test_ema_three_steps(self):
     mean = [jnp.array([1., -2.]), jnp.array([-3., 4.]), jnp.array([5., 6.])]
@@ -483,6 +615,12 @@ class SageTest(unittest.TestCase):
       gradient = nnx.grad(loss, argnums=nnx.DiffState(0, nnx.LoRAParam), has_aux=True)
       grads = jax.vmap(gradient, in_axes=(None, 0))(model, example)[0]
       expected = dtv.alignment_scores(grads)
+      def policy(model, train_example):
+        cfg = SimpleNamespace(**{**vars(config), 'beta': 0.})
+        return grpo_loss(model, train_example, cfg, 0, 1)
+      policy_grads = jax.vmap(nnx.grad(policy, argnums=nnx.DiffState(0, nnx.LoRAParam),
+                                      has_aux=True), in_axes=(None, 0))(model, example)[0]
+      trainer.score_objective, trainer._policy_score_loss_fn = 'policy', policy
       group_model = Transformer()
       group_opt = nnx.Optimizer(group_model, optax.adamw(.001), wrt=nnx.LoRAParam)
       group_opt.sage = sage.SageState(nnx.to_pure_dict(nnx.state(group_model, nnx.LoRAParam)))
@@ -490,7 +628,8 @@ class SageTest(unittest.TestCase):
       group_step = nnx.jit(trainer._train_step, donate_argnames=('optimizer',))
       _, group_aux = group_step(group_model, group_opt, example)
       np.testing.assert_allclose(group_aux['sage_scores'], dtv.alignment_scores(
-          grads, scope='group', num_generations=4), rtol=2e-5, atol=1e-7)
+          policy_grads, scope='group', num_generations=4), rtol=2e-5, atol=1e-7)
+      trainer.score_objective = 'total'
       trainer.ema_type, trainer.ema_beta = 'batch', 0
       before = model.embedding[...].copy()
       step = nnx.jit(trainer._train_step, donate_argnames=('optimizer',))
@@ -573,6 +712,7 @@ printf '%s\\n' "$TUNIX_SAGE" "$TUNIX_SAGE_EMA_BETA" "$TUNIX_DTV_FILTER" "$TUNIX_
                  TUNIX_MY_RESULT_DIR=str(results), TUNIX_SAGE_EMA_BETA='0',
                  TUNIX_DTV_FLIP_FREQUENCY='2', TUNIX_DTV_FLIP_BATCH_FRACTION='0.1')
       env.pop('TUNIX_SAGE_EMA_TYPE', None)
+      env.pop('TUNIX_SAGE_SCORE_OBJECTIVE', None)
       for edit in ('flip', 'filter'):
         run = subprocess.run(['bash', str(scripts / 'run_sage.sh'), edit],
                              env=env, text=True, capture_output=True)
@@ -580,10 +720,13 @@ printf '%s\\n' "$TUNIX_SAGE" "$TUNIX_SAGE_EMA_BETA" "$TUNIX_DTV_FILTER" "$TUNIX_
         values = (root / 'capture').read_text().splitlines()
         self.assertEqual(values[:5], ['1', '0', '1' if edit == 'filter' else '0', '2', '0.1'])
         self.assertIn('sage_' + edit + '_ema0_', values[5])
+        self.assertIn('_scorepolicy_', values[5])
+      env['TUNIX_SAGE_SCORE_OBJECTIVE'] = 'total'
       env['TUNIX_SAGE_EMA_TYPE'] = 'group'
       subprocess.run(['bash', str(scripts / 'run_sage.sh'), 'flip'],
                      env=env, text=True, capture_output=True, check=True)
       self.assertIn('sage_flip_group_ema0_', (root / 'capture').read_text())
+      self.assertIn('_scoretotal_', (root / 'capture').read_text())
 
 
 if __name__ == '__main__':

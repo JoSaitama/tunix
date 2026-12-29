@@ -1,4 +1,4 @@
-"""Batch or group-conditioned SAGE reference with streaming full-loss gradients and fresh-run state."""
+"""Batch or group-conditioned SAGE reference with streaming full-loss edits and fresh-run state."""
 
 from __future__ import annotations
 
@@ -22,10 +22,16 @@ def validate_ema_type(ema_type, num_generations):
     raise ValueError('Group EMA requires at least two completions per prompt.')
 
 
+def validate_score_objective(objective):
+  if objective not in ('policy', 'total'):
+    raise ValueError('TUNIX_SAGE_SCORE_OBJECTIVE must be policy or total.')
+  return objective
+
+
 def configuration_from_environment(environ):
   config = dtv.configuration_from_environment(environ)
   if config['scope'] != 'batch' or config['loo'] or config['random_flip_seed'] is not None:
-    raise ValueError('SAGE requires batch full-loss scoring without LOO or random flip.')
+    raise ValueError('SAGE requires the batch launcher without LOO or random flip.')
   ema_type = environ.get('TUNIX_SAGE_EMA_TYPE', 'batch')
   validate_ema_type(ema_type, config['num_generations'])
   beta = float(environ.get('TUNIX_SAGE_EMA_BETA', '0.5'))
@@ -35,6 +41,7 @@ def configuration_from_environment(environ):
   if budget not in ('fraction', 'all-negative'):
     raise ValueError('TUNIX_SAGE_BUDGET must be fraction or all-negative.')
   return dict(
+      score_objective=validate_score_objective(environ.get('TUNIX_SAGE_SCORE_OBJECTIVE', 'policy')),
       ema_type=ema_type, num_generations=config['num_generations'],
       ema_beta=beta, budget=budget, filter_only=config['filter_only'],
       batch_flip_fraction=config['batch_flip_fraction'],
@@ -104,7 +111,10 @@ class SageTrainer(rl_trainer.Trainer):
 
   def __init__(self, *args, ema_beta=0.5, budget='fraction', filter_only=False,
                batch_flip_fraction=None, max_flip_fraction='0.1', frequency=1,
-               decisions_path=None, ema_type='batch', num_generations=0, **kwargs):
+               decisions_path=None, ema_type='batch', num_generations=0,
+               score_objective='policy', **kwargs):
+    self.score_objective = validate_score_objective(score_objective)
+    self._policy_score_loss_fn = None
     validate_ema_type(ema_type, num_generations)
     self.ema_type = ema_type
     self.num_generations = num_generations
@@ -134,6 +144,14 @@ class SageTrainer(rl_trainer.Trainer):
     self.optimizer.sage = SageState(parameters)
     if decisions_path:
       os.makedirs(os.path.dirname(os.path.abspath(decisions_path)), exist_ok=True)
+
+  def with_policy_score_loss_fn(self, loss_fn, *, has_aux=False):
+    # GRPOLearner supplies its existing GRPO loss with only KL disabled.
+    if self.score_objective == 'policy':
+      if not has_aux:
+        raise ValueError('SAGE expects the GRPO policy loss with auxiliary metrics.')
+      self.clear_jit_cache()
+      self._policy_score_loss_fn = loss_fn
 
   @property
   def iter_steps(self):
@@ -174,8 +192,9 @@ class SageTrainer(rl_trainer.Trainer):
     parameters = nnx.to_pure_dict(template)
     zero = jax.tree.map(lambda x: jnp.zeros_like(x, dtype=jnp.float32), parameters)
 
-    def sample_loss(model, item):
-      return self.loss_fn(model, **item) if isinstance(item, dict) else self.loss_fn(model, item)
+    policy_score = self.score_objective == 'policy'
+    if policy_score and self._policy_score_loss_fn is None:
+      raise RuntimeError('SAGE policy scoring requires the GRPO policy loss hook.')
 
     graphdef, trainable, frozen = nnx.split(model, wrt, ...)
     trainable_structure = jax.tree.structure(trainable)
@@ -183,32 +202,37 @@ class SageTrainer(rl_trainer.Trainer):
     trainable_arrays = tuple(jax.tree.leaves(trainable))
     frozen_arrays = tuple(jax.tree.leaves(frozen))
 
-    def functional_loss(parameter_arrays, backbone_arrays, item):
+    def functional_loss(parameter_arrays, backbone_arrays, item, *, scoring=False):
       # Raw JAX transforms must capture arrays, not live NNX Variables. Rebuild
       # both states inside this trace so nested nnx.jit model forwards can
       # merge their state without mutating a Param created in an outer trace.
       parameter_state = jax.tree.unflatten(trainable_structure, parameter_arrays)
       backbone_state = jax.tree.unflatten(frozen_structure, backbone_arrays)
-      return sample_loss(nnx.merge(graphdef, parameter_state, backbone_state), item)
+      merged = nnx.merge(graphdef, parameter_state, backbone_state)
+      fn = self._policy_score_loss_fn if scoring and policy_score else self.loss_fn
+      return fn(merged, **item) if isinstance(item, dict) else fn(merged, item)
 
     grad_fn = jax.value_and_grad(functional_loss, has_aux=True)
 
-    def sample(i):
+    def sample(i, scoring=False):
       item = jax.tree.map(lambda x: jax.lax.dynamic_slice_in_dim(x, i, 1, axis=0), inputs)
-      (loss, aux), gradient = grad_fn(trainable_arrays, frozen_arrays, item)
+      (loss, aux), gradient = grad_fn(trainable_arrays, frozen_arrays, item, scoring=scoring)
       return loss, aux, nnx.to_pure_dict(jax.tree.unflatten(trainable_structure, gradient))
 
-    # Obtain the aux structure without another executed forward pass.
-    loss_shape, aux_shape, _ = jax.eval_shape(lambda: sample(0))
-    zero_aux = jax.tree.map(lambda x: jnp.zeros(x.shape, x.dtype), aux_shape)
+    def masked_sampler(scoring):
+      # Policy and full losses can have different auxiliary dtypes.
+      def one(i):
+        return sample(i, scoring=scoring)
+      shape = jax.eval_shape(lambda: one(0))
+      return lambda i: jax.lax.cond(
+          valid[i], one, lambda _: jax.tree.map(
+              lambda x: jnp.zeros(x.shape, x.dtype), shape), i)
 
-    def valid_sample(i):
-      return jax.lax.cond(valid[i], sample,
-                          lambda _: (jnp.zeros(loss_shape.shape, loss_shape.dtype), zero_aux,
-                                     jax.tree.map(jnp.zeros_like, parameters)), i)
+    valid_sample = masked_sampler(False)
+    score_sample = masked_sampler(True) if policy_score else valid_sample
 
     def collect(total, i):
-      loss, aux, g = valid_sample(i)
+      loss, aux, g = score_sample(i)
       return jax.tree.map(lambda s, x: s + x.astype(jnp.float32), total, g), (loss, aux)
 
     state = optimizer.sage
@@ -217,7 +241,7 @@ class SageTrainer(rl_trainer.Trainer):
 
     def score_rows(indices, ref):
       def score_one(_, i):
-        _, _, gradient = valid_sample(i)
+        _, _, gradient = score_sample(i)
         score = score_gradient(gradient, ref, legacy_dtype=self.ema_beta == 0)
         return None, score
 
@@ -241,7 +265,7 @@ class SageTrainer(rl_trainer.Trainer):
       def process_group(running, indices):
         # Preserve the flat FP32 summation order for the global history.
         def collect_both(carry, i):
-          loss, aux, g = valid_sample(i)
+          loss, aux, g = score_sample(i)
           def add(acc):
             return jax.tree.map(lambda s, x: s + x.astype(jnp.float32), acc, g)
           return (add(carry[0]), add(carry[1])), (loss, aux)
@@ -284,31 +308,38 @@ class SageTrainer(rl_trainer.Trainer):
     retained = jnp.sum(weights > 0) if self.filter_only else population
     update_denominator = jnp.maximum(retained, 1)
 
+    def metrics(losses, sample_aux):
+      loss = jnp.sum(weights * losses) / update_denominator
+      raw_loss = jnp.sum(losses) / denominator
+      aux_weights = (weights > 0) if self.filter_only else valid
+      aux = jax.tree.map(lambda x: jnp.sum(x * aux_weights) / update_denominator, sample_aux)
+      return loss, raw_loss, aux
+
     def signed_pass():
       def add(total, i):
-        _, _, g = valid_sample(i)
-        return jax.tree.map(lambda s, x: s + weights[i] * x.astype(jnp.float32), total, g), None
-      summed, _ = jax.lax.scan(add, zero, jnp.arange(n))
+        full_loss, full_aux, g = valid_sample(i)
+        summed = jax.tree.map(lambda s, x: s + weights[i] * x.astype(jnp.float32), total, g)
+        return summed, (full_loss, full_aux)
+      summed, outputs = jax.lax.scan(add, zero, jnp.arange(n))
       def normalize(g, p):
         # Existing filter sums in the gradient dtype before dividing; flip
         # uses a mean with FP32 accumulation for BF16 leaves.
         if self.filter_only:
           return (g.astype(p.dtype) / update_denominator).astype(p.dtype)
         return (g / update_denominator).astype(p.dtype)
-      return jax.tree.map(normalize, summed, parameters)
+      return jax.tree.map(normalize, summed, parameters), metrics(*outputs)
 
     def ordinary_pass():
-      # Preserve the original batch differentiation when no editing is needed.
-      (_, _), gradient = grad_fn(trainable_arrays, frozen_arrays, inputs)
-      return nnx.to_pure_dict(jax.tree.unflatten(trainable_structure, gradient))
+      # Keep vanilla batch differentiation. Policy-only diagnostics must never
+      # replace the full training loss or its KL metric.
+      (loss, aux), gradient = grad_fn(trainable_arrays, frozen_arrays, inputs)
+      stats = (loss, loss, aux) if policy_score else metrics(losses, sample_aux)
+      return nnx.to_pure_dict(jax.tree.unflatten(trainable_structure, gradient)), stats
 
-    direction = jax.lax.cond(jnp.any(selected) | ~jnp.all(valid), signed_pass, ordinary_pass)
-    loss = jnp.sum(weights * losses) / update_denominator
-    raw_loss = jnp.sum(losses) / denominator
-    aux_weights = (weights > 0) if self.filter_only else valid
-    aux = jax.tree.map(lambda x: jnp.sum(x * aux_weights) / update_denominator, sample_aux)
+    direction, (loss, raw_loss, aux) = jax.lax.cond(
+        jnp.any(selected) | ~jnp.all(valid), signed_pass, ordinary_pass)
     finite = (layout_ok & refs_ok & (population > 0)
-              & tree_finite((losses, raw_mean, moment, reference, direction))
+              & tree_finite((losses, raw_loss, raw_mean, moment, reference, direction))
               & jnp.isfinite(loss))
 
     def commit(model, optimizer):
@@ -355,7 +386,7 @@ class SageTrainer(rl_trainer.Trainer):
       enabled = bool(aux['sage_enabled'])
       record = dict(
           method='sage', edit='filter' if self.filter_only else 'flip',
-          ema_beta=self.ema_beta, score_objective='total', edit_application='full',
+          ema_beta=self.ema_beta, score_objective=self.score_objective, edit_application='full',
           scope=self.ema_type, ema_type=self.ema_type, quota_scope='batch',
           num_generations=self.num_generations, frequency=self.frequency, quota_policy=self.quota_policy,
           budget=self.budget, configured_fraction=self.numerator / self.denominator,

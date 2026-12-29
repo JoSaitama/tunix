@@ -30,6 +30,13 @@ class InspectSageRunTest(unittest.TestCase):
         self.assertEqual(result['actual_edit_fraction'], .5)
         self.assertEqual(result['most_opposed_batches'][0]['raw_mean_reference_cosine'], -.125)
 
+    def test_score_objective_and_mixed_runs(self):
+        first = dict(record(), score_objective='policy', edit_application='full')
+        second = dict(first, sage_ema_step=2, score_objective='total')
+        result = audit.summarize_decisions([first, second])
+        self.assertEqual(result['configuration']['score_objective'], 'policy')
+        self.assertIn('method/configuration changed', str(result['first_violations']))
+
     def test_group_reference_does_not_imply_batch_cosine(self):
         result = audit.summarize_decisions([dict(record(), ema_type='group')])
         self.assertEqual(result['configuration']['ema_type'], 'group')

@@ -30,7 +30,10 @@ def summarize_decisions(records):
         check(bool(row['sage_enabled']) == enabled, 'frequency phase mismatch')
         ema_type = row.get('ema_type', 'batch')
         check(ema_type in ('batch', 'group'), 'invalid EMA type')
-        configurations.add((ema_type, row.get('num_generations')) + tuple(row.get(key) for key in (
+        objective = row.get('score_objective', 'total')
+        check(objective in ('policy', 'total'), 'invalid score objective')
+        check(row.get('edit_application', 'full') == 'full', 'invalid edit application')
+        configurations.add((ema_type, objective, row.get('num_generations')) + tuple(row.get(key) for key in (
             'ema_beta', 'edit', 'frequency', 'budget', 'quota_policy', 'configured_fraction')))
         valid, weights = row['valid'], row['weights']
         check(len(weights) == len(valid), 'weights/valid shape mismatch')
@@ -95,7 +98,9 @@ def summarize_decisions(records):
                                 edit_fraction=sum(r['edits'] for r in window) / max(n, 1),
                                 mean_raw_reference_cosine=statistics.mean(cosines) if cosines else None))
     return dict(observed_updates=len(records), valid_completions=seen, edited=edited,
-                configuration={'ema_type': records[0].get('ema_type', 'batch'), **{k: records[0].get(k) for k in (
+                configuration={'score_objective': records[0].get('score_objective', 'total'),
+                               'edit_application': records[0].get('edit_application', 'full'),
+                               'ema_type': records[0].get('ema_type', 'batch'), **{k: records[0].get(k) for k in (
                     'ema_beta', 'edit', 'frequency', 'budget', 'quota_policy', 'configured_fraction')}}
                 if records else {},
                 actual_edit_fraction=edited/max(seen, 1),

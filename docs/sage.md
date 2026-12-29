@@ -1,14 +1,29 @@
 # SAGE EMA on the legacy Gemma/GSM8K pipeline
 
-SAGE changes the full-gradient batch reference used by the existing editing
-experiment. It uses the existing GRPO loss, reward/rank-reversal implementation,
+SAGE changes the scoring reference used by the existing editing experiment. It uses the existing GRPO loss, reward/rank-reversal implementation,
 LoRA initialization, model loading, rollout, AdamW and evaluator. The method
 name in decisions is `sage`, with `edit=flip` or `edit=filter`.
+
+The default `TUNIX_SAGE_SCORE_OBJECTIVE=policy` reuses the policy-only loss
+hook of GSM8K DTV for both the EMA and the individual scores. The normal loss
+still uses the configured KL coefficient (0.08 for GSM8K). A selected Flip
+reverses the entire policy-plus-KL contribution. Filter removes that entire
+contribution. Set `TUNIX_SAGE_SCORE_OBJECTIVE=total` to reproduce the previous
+SAGE scoring method, which includes KL in both the EMA and individual scores.
+Keep these methods separate when comparing results. Labels include
+`scorepolicy` or `scoretotal`, and decisions report `score_objective` and
+`edit_application=full`.
+
+When all four final rewards for a prompt are equal, all four advantages are
+zero. With policy scoring each gradient and score is zero even with a nonzero
+history. These valid completions stay in the denominator, keep weight +1 and
+contribute the original KL gradient. No resampling occurs. An entirely tied
+batch still advances EMA once with a zero input.
 
 For the default `TUNIX_SAGE_EMA_TYPE=batch`, at each logical optimizer update, using the original valid completion gradients:
 
 ```text
-g_i = grad_LoRA(existing policy loss_i + lambda_KL * existing KL_i)
+g_i = grad_LoRA(existing policy loss_i)  # total mode includes lambda_KL * KL_i
 raw_mean = sum(valid g_i) / number_of_valid_completions
 m = beta_EMA * m + (1 - beta_EMA) * raw_mean
 u = u + 1
@@ -19,7 +34,7 @@ score_i = dot(g_i, reference)
 ## Group-conditioned reference
 
 Set `TUNIX_SAGE_EMA_TYPE=group` to change only the scoring reference. For
-prompt p, let h be the mean full gradient of its valid consecutive completions,
+prompt p, let h be the mean scoring gradient of its valid consecutive completions,
 including the one being scored. At step t (starting at 1) use
 
 ```text
@@ -103,11 +118,13 @@ by default; `TUNIX_SAGE_SAVE_MODEL=1` explicitly enables it. EMA is held in memo
 only, so interrupted SAGE jobs start again from the beginning.
 
 The decisions JSONL records scores, weights, selected indices, valid rows,
-coefficient, frequency, budget, actual edit count, EMA update count, raw-mean
+coefficient, frequency, budget, actual edit count, EMA update count, raw scoring
 gradient norm, EMA norm and reference norm on every update. Scores for inactive
 editing steps are null. Whole gradient-vector snapshots are not written.
 The diagnostics use the `sage_*` prefix. KL remains an unsigned auxiliary metric
-for flip and a retained-completion mean for filter.
+for flip. The policy-scoring path reports the original GRPO batch KL when the
+update uses vanilla batch differentiation. The signed path reports the mean
+of per-completion KL over retained completions.
 
 ## Local verification
 
@@ -214,8 +231,27 @@ vectorized path. On a fixed Gemma rollout, compare the sample gradients, scores,
 selected indices and optimizer update before claiming that EMA is the only
 effective difference. No production training behavior was changed by this audit.
 
-An EMA reference can disagree with the current raw mean, and a large raw KL
-gradient enters EMA before optimizer clipping. Flipping a negative-score sample
-improves alignment with the chosen reference; this alone does not guarantee
-alignment with the current batch mean or improved held-out accuracy. A bad
-training result therefore requires diagnostics beyond checking the recurrence.
+The EMA can disagree with the current mean. In total mode a large KL
+gradient can enter the reference before clipping. With policy scoring, flipping
+a negative score improves the policy component's projection onto the chosen
+batch reference. The flipped KL component can change the total projection.
+Neither score certifies improvement in held-out accuracy.
+
+## Single-chip policy scoring sweep on one four-chip v5p worker
+
+Run `bash my_example/run_sage_policy_parallel.sh all` from the repository
+root on an idle worker. The launcher starts a background supervisor with
+seed 5, Mismatch-20%, batch quota 0.2, frequency 2, policy scoring and full
+Flip. Each job has its own chip, port, mesh (1,1) and timestamped logs.
+
+| Wave | Chip 0 | Chip 1 | Chip 2 | Chip 3 |
+| --- | --- | --- | --- | --- |
+| priority | Batch β=0 | Group β=0 | Batch β=0.5 | Group β=0.5 |
+| extra | idle | idle | Batch β=0.2 | Group β=0.2 |
+
+Use `priority` or `extra` instead of `all` to run just that wave. The
+second wave in `all` starts only if all four priority jobs pass the checks.
+The printed directory contains parallel.log, exit_code and a .run path per
+experiment. A successful RESULT line includes pre/post accuracy and the actual
+flip fraction across the full training run. Inspect each run's nohup.log on
+failure. A single seed is exploratory.

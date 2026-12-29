@@ -14175,3 +14175,16 @@ This file tracks engineering changes made in this repository.
 - 新增 controlled_verification 下的 run_method.sh、method_run.py、gain_tradeoff.py、geometry_audit.py、geometry_figures.py、matched_verification.py，更新 toy_grpo.py、README.md 和根目录 develop.md。按独立运行目录汇总 Gaussian 30 seeds 和 Toy GRPO p20/p50/p80 rank reversal，输出 2 张三联图和 6 张单图。训练和旧版诊断入口保持原逻辑。
 - 本地验证：bash -n controlled_verification/run_method.sh，指定 CV_PYTHON 后执行 bash controlled_verification/run_method.sh。4 项单元测试、数值交叉检查和 8 张 PNG 的 ZIP、尺寸与 DPI 检查通过。20% Gaussian 的三组 gain 为 0.103398、0.168759、0.172212，p50 的三组 gain 为 0.587127、0.548080、0.594939 pp。
 - 限制：仅 p50 绘制 GRPO 图，三档均保留原始数据。服务器尚未运行，缺少本地依赖时需要可用的 pip 和软件包源。不使用 TPU。
+
+## 2026-12-29 — SAGE 对齐 GSM8K 论文 DTV 的 policy 评分与完整梯度编辑
+
+- 核实 run_dbc_self_inf_policy.sh group、GRPOLearner、SelfInfTrainer。组内最终 reward 全等时 advantage 与 policy 分数为零，默认阈值保留四条和 KL。完整评分的单独 DTV Flip/Filter 入口维持原状。
+- 修改 tunix/rl/sage_trainer.py、tunix/rl/rl_cluster.py，复用 GRPO 的 policy loss 注册接口。SAGE 默认 TUNIX_SAGE_SCORE_OBJECTIVE=policy，历史 EMA、当前均值和评分均排除 KL，Flip/Filter 仍编辑完整梯度。total 保留旧实验口径。修改 my_example/run_dtv_flip.sh 的 SAGE 分支、my_example/run_sage_mismatch20_queue.sh、my_example/rebuttal/inspect_sage_run.py、docs/sage.md，标记和检查评分口径。新增 tests/rl/sage_trainer_test.py、tests/my_example/inspect_sage_run_test.py 中的回归用例，更新 develop.md。
+- 本地 /private/tmp/sage-group-1226/bin/python，JAX_PLATFORMS=cpu、XLA_FLAGS=--xla_force_host_platform_device_count=4，分别设置 TUNIX_SAGE_TEST_ISOLATED=1 和 TUNIX_FLIP_TEST_ISOLATED=1 后运行 python -m unittest discover -s tests/rl -p sage_trainer_test.py 与 dtv_flip_trainer_test.py，21 和 31 项均通过。python tests/my_example/inspect_sage_run_test.py 6 项通过。bash -n、py_compile、git diff --check 通过。覆盖同分组、非零 KL、已有历史、跳步、Group beta0 全负候选 Filter 对照 DTV、带符号完整梯度与 Adam 状态。
+- 风险：仅本地隔离 CPU 小模型，未测完整 TPU/Gemma 或训练收益。policy 模式无编辑且全有效步沿用 GRPO 的 batch token 平均 KL 日志，有编辑步沿用逐条 KL 再平均。既有 SAGE 数据按 total 解读，复跑旧配置需要显式选择 total。
+
+## 2026-12-29 — SAGE Policy-only 评分与完整 Flip 的单芯片并行启动
+
+- 新增 my_example/run_sage_policy_parallel.sh，更新 docs/sage.md、develop.md。沿用 seed5、Mismatch-20%、固定 batch 0.2、frequency 2、mesh (1,1)。先同时跑 Batch/Group × β=0/0.5，四组成功后补 Batch/Group × β=0.2。支持 all、priority、extra 三个入口。独立芯片、端口和时间戳目录，检查决策配置、691 步和 1319 题评测。
+- 验证：bash -n 检查启动器和后台脚本；python3 /private/tmp/verify_sage_policy_parallel_1229.py 用真实下游启动脚本和参数解析器、模拟训练及日志，验证三种模式和首轮失败停止逻辑通过。git diff --check 通过。只读核对 worker0 分支、同名文件与环境覆盖状态。
+- 风险：未在节点启动训练。隔离 CPU 测试和启动器模拟不能确认 TPU 峰值显存或准确率。仅提交本次 SAGE 实现、测试、启动器和文档，保留其余本地改动。

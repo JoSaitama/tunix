@@ -10,10 +10,15 @@ case "$TUNIX_SAGE_EMA_TYPE" in
   batch|group) ;;
   *) echo 'Expected batch or group' >&2; exit 2 ;;
 esac
+export TUNIX_SAGE_SCORE_OBJECTIVE="${TUNIX_SAGE_SCORE_OBJECTIVE-policy}"
+case "$TUNIX_SAGE_SCORE_OBJECTIVE" in
+  policy|total) ;;
+  *) echo 'Expected policy or total' >&2; exit 2 ;;
+esac
 test -x .venv_jax081/bin/python
 test -f my_example/run_sage.sh
 mkdir -p logs
-tag=sage_flip_${TUNIX_SAGE_EMA_TYPE}_ema0p5_batchcap0p2_freq2
+tag=sage_flip_score${TUNIX_SAGE_SCORE_OBJECTIVE}_${TUNIX_SAGE_EMA_TYPE}_ema0p5_batchcap0p2_freq2
 q="$PWD/logs/queue_${tag}_seed5_0_13_21_42_mismatch20_$(TZ=Asia/Shanghai date +%Y%m%d_%H%M%S)"
 mkdir "$q"
 
@@ -21,7 +26,7 @@ nohup bash -s -- "$q" "$tag" >"$q/queue.log" 2>&1 <<'QUEUE' &
 set -euo pipefail
 q=$1
 tag=$2
-readonly expected_type=$TUNIX_SAGE_EMA_TYPE
+readonly expected_type=$TUNIX_SAGE_EMA_TYPE expected_score=$TUNIX_SAGE_SCORE_OBJECTIVE
 trap 'rc=$?; echo "$rc" >"$q/exit_code"' EXIT
 exec 9>logs/.sage_m20_f2.lock
 flock -n 9 || { echo '已有同配置队列'; exit 3; }
@@ -47,6 +52,7 @@ for seed in 5 0 13 21 42; do
     if [[ -f my_example/.env ]]; then source my_example/.env; fi
     [[ $TUNIX_REWARD_RANK_NOISE_FRACTION == 0.2 && $TUNIX_REWARD_MODE == accuracy &&
        $TUNIX_EXPERIMENT_SEED == "$seed" && $TUNIX_REWARD_RANK_NOISE_SEED == "$seed" &&
+       $TUNIX_SAGE_SCORE_OBJECTIVE == "$expected_score" &&
        $TUNIX_SAGE_EMA_TYPE == "$expected_type" && $TUNIX_SAGE == 1 && $TUNIX_SAGE_EMA_BETA == 0.5 && $TUNIX_SAGE_BUDGET == fraction &&
        $TUNIX_DTV_FLIP_BATCH_FRACTION == 0.2 && $TUNIX_DTV_FLIP_FREQUENCY == 2 &&
        -z $TUNIX_SAGE_SMOKE_STEPS && $TUNIX_SAGE_SAVE_MODEL == 0 ]]
@@ -66,7 +72,7 @@ for seed in 5 0 13 21 42; do
   if ((rc)); then echo "FAILED $run/nohup.log"; exit "$rc"; fi
   grep -F "Reward rank reversal enabled: fraction=0.2 seed=$seed" "$run/nohup.log" ||
     { echo "未确认噪声配置，停止队列"; exit 4; }
-  python - "$run" "$expected_type" <<'PYTHON'
+  python - "$run" "$expected_type" "$expected_score" <<'PYTHON'
 import json
 from pathlib import Path
 import sys
@@ -75,6 +81,7 @@ path, = (Path(sys.argv[1]) / 'results').glob('*__decisions.jsonl')
 rows = [json.loads(line) for line in path.read_text().splitlines()]
 if len(rows) != 691 or any(
     r['ema_type'] != sys.argv[2] or r['edit'] != 'flip' or r['ema_beta'] != .5
+    or r['score_objective'] != sys.argv[3] or r['edit_application'] != 'full'
     or r['frequency'] != 2 or r['configured_fraction'] != .2 or r['num_generations'] != 4
     or r['sage_ema_step'] != i or r['sage_enabled'] != bool(i % 2)
     for i, r in enumerate(rows, 1)):
