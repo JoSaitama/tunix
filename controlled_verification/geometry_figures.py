@@ -19,7 +19,7 @@ V,D,RED,GREY=st.BLUE,st.ORANGE,st.RED,st.GRAY
 FIX="#19805F"
 
 
-def draw_geometry(ax, is_gauss):
+def draw_geometry(ax, is_gauss, batch_example=None):
     if is_gauss:
         with np.load(ga.OUT/"geometry_data.npz") as z:
             g,keep=z["updates"],z["keep"]
@@ -29,6 +29,20 @@ def draw_geometry(ax, is_gauss):
         labels=(r"$\theta_1$",r"$\theta_2$")
         def surface(x):
             return ga.loss(x)
+    elif batch_example is not None:
+        # Only the drawing is projected. Scoring and gains use all four logits.
+        pi, samples, keep = batch_example
+        clean = pi * (np.array([1, 1, 0, 0])-pi[:2].sum())
+        e1 = clean / np.linalg.norm(clean)
+        residual = samples.mean(0) - e1*(samples.mean(0) @ e1)
+        basis = np.column_stack((e1, residual / np.linalg.norm(residual)))
+        np.testing.assert_allclose(basis.T @ basis, np.eye(2), atol=1e-12)
+        g, ref = samples @ basis, clean @ basis
+        bounds=(-.088,.092,-.066,.096)
+        ticks=([-.05,0,.05],[-.05,0,.05])
+        labels=(r"$u_1$",r"$u_2$")
+        def surface(x):
+            return gr.success(pi,x.reshape(-1,2)@basis.T).reshape(x.shape[:2])
     else:
         # First group in lexicographic enumeration with a negative DTV score.
         pi=np.full(4,.25)
@@ -62,12 +76,12 @@ def draw_geometry(ax, is_gauss):
     for vector,color,z in [(ref,"black",5),(g[keep].mean(0),D,6),(g.mean(0),V,7)]:
         arrow(vector,color,2.7,18,z)
     ax.scatter([0],[0],c="black",s=17,zorder=8)
-    if not is_gauss:
+    if not is_gauss and batch_example is None:
         ax.text(.038,.028,r"$\times 2$",color=RED,fontsize=15)
-    keys=[("Clean" if is_gauss else "Clean proj.","black"),("Vanilla",V),("DTV",D),
+    keys=[("Clean" if is_gauss or batch_example is not None else "Clean proj.","black"),("Vanilla",V),("DTV",D),
           ("Kept","#999999"),("Filtered",RED)]
     ax.legend(handles=[plt.Line2D([],[],color=c,label=n,lw=2) for n,c in keys],
-              loc="lower right" if is_gauss else "upper left",fontsize=15,
+              loc="lower right",fontsize=15,
               handlelength=1.1,handletextpad=.4,labelspacing=.16,borderpad=.25,
               framealpha=.90,edgecolor="none",borderaxespad=.25)
 

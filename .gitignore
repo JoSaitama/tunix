@@ -44,3 +44,5 @@ google/gemma-3-1b-it-lora/
 /logs/plots/Gaussian_*.png
 /logs/plots/Rank_p50_*.png
 /logs/plots/DTV_Tradeoff_PNG.zip
+/logs/plots/Rank_batch_p50_*.png
+/logs/plots/DTV_Batch_PNG.zip

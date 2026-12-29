@@ -14194,3 +14194,15 @@ This file tracks engineering changes made in this repository.
 - 修改 controlled_verification/run_method.sh、method_run.py、README.md、.gitignore、develop.md，新增 controlled_verification/cleanup_runs.py。验证后发布 8 张 PNG 和 ZIP 至 logs/plots/，统计数据与日志归至 dtv_data/，复用 logs/.dtv-cache/。可选 --clean-old-runs 核对 f61077c 导出源码、成功标志、汇总和逐文件结果，跳过未确认的副本。
 - 本地 bash -n、bash controlled_verification/run_method.sh、带 --clean-old-runs 的模拟目录测试通过。4 个单元测试和 8 张图片验证通过。已验证旧副本清理、保留修改过的源码和无关 PNG。未修改训练。
 - 限制：服务器 SSH 受当前执行环境限制，尚未在服务器执行。原 controlled_verification/runs/ 历史实验不自动删除。
+
+## 2026-12-29 — DTV 参考方向范围对照与 Vanilla 零基线
+
+- 修改 controlled_verification/{gain_tradeoff.py,geometry_figures.py,run_method.sh,README.md}、.gitignore、develop.md，新增 controlled_verification/batch_rank.py。保留单组精确枚举，另加 4×4 的跨组与组内打分配对比较。绘图基线是相对 Vanilla 的收益差为 0。
+- 验证：bash controlled_verification/run_method.sh --batch-study 通过，原 4 项测试、1–99% 单组线性检查、两套 ZIP 和 300 DPI 检查通过。另抽 10 万批独立验证 p50、反转率 20%，跨组 DTV 和 Loo 相对 Vanilla 为 +0.10463、+0.13064 pp，与分层估计一致。
+- 这是共享策略的固定点模拟，新增批次对照使用 Monte Carlo，实际训练若只在组内打分不能用它代替组内结论。未改训练、未连接节点。
+
+## 2026-12-29 — Controlled Verification 论文图排版
+
+- 更新 controlled_verification/gain_tradeoff.py、batch_rank.py、geometry_figures.py 和 develop.md。三联图编号和标题统一放在横轴下，单图保留无编号标题。Geometry 和 Sweep 图例移至右下，缩短竖向参考线避免文字遮挡。
+- 验证：运行 bash controlled_verification/run_method.sh --batch-study，检查 Gaussian、单组及 4×4 图，两个 ZIP 均含 8 张 300 DPI PNG，与独立文件相同。summary、batch_rank、single_rank_grid 三份 CSV 的校验值未变。
+- 仅本地生成，尚未推送或更新服务器目录。为给右下角图例留空间，调整了 sweep 纵轴范围，未修改实验数据。

@@ -97,3 +97,22 @@ That fallback requires package access. No TPU runtime or model is used.
 The command prints the worker output directory and waits for completion.
 Check `run.log`, `sources.sha256` and `exit_code` there if disconnected.
 Exit code zero means tests, both experiments and PNG packaging succeeded.
+
+## Optional batch reference comparison
+
+Run `bash controlled_verification/run_method.sh --batch-study` to also create
+`logs/plots/DTV_Batch_PNG.zip` with Gaussian and Rank_batch_p50 panels. The
+original single-group plots and archive remain separate. Both use Vanilla
+as the zero line for differences in one-step gain.
+
+In batch_rank.py four independent four-rollout groups share a policy. Advantages
+are computed separately within each group and held fixed. Compare batch-wide
+scores over 16 rollouts with four within-group scores on the same samples.
+Loo keeps at least 25% in each scoring population. Each of 30 seeds uses 2,048
+batches per number of reversed groups, reusing actions across conditions.
+Binomial weights mix these strata for each reversal probability. The sweep
+shows paired pointwise 95% t intervals and the last panel shows one SD over
+seed estimates. The projected example is seed 0, first batch conditional on
+one selected group. The axes span the clean gradient and Vanilla update.
+The two CSVs under dtv_data are batch_rank.csv (including group controls) and
+single_rank_grid.csv (exact one-group baseline, initial success 1% through 99%).

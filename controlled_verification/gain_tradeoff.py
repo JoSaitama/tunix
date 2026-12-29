@@ -60,30 +60,34 @@ def gaussian_gap(d):
                                         for k in ("gain_at_mean", "mean_gain", "gap")})
 
 
-def sweep(ax, d, gaussian):
-    ax.axhline(0, color=st.GRAY, lw=1)
-    ax.axvline(20, color=st.GRAY, ls=":", lw=1)
+def sweep(ax, d, gaussian, batch=False):
+    ax.axhline(0, color=st.BLUE, lw=1.9, ls=(0,(6,3)), label="Vanilla")
+    ax.axvline(20, ymin=.13, color=st.GRAY, ls=":", lw=1)
     x = 100 * st.RATES
     for m, marker in [(1,"o"), (2,"s")]:
         c = st.STYLES[METHODS[m]][0]
         delta = d["gain"][:, :, m] - d["gain"][:, :, 0]
         y = delta.mean(0)
-        if gaussian:
+        if gaussian or batch:
             half = 2.04523 * delta.std(0, ddof=1) / np.sqrt(len(delta))
             ax.fill_between(x, y-half, y+half, color=c, alpha=.23, lw=0)
         ax.plot(x, y, color=c, label=METHODS[m], lw=1.9, ls="-" if m==1 else "--",
                 markevery=[Q], marker=marker, mec="white", mew=.65, ms=8)
-        ax.annotate(f"{y[Q]:+.4f}", (20,y[Q]), xytext=(0,10 if m==2 else -21 if gaussian else -27),
+        offset = (0,13) if m==2 else ((12,-25) if gaussian or batch else (0,-27))
+        ax.annotate(f"{y[Q]:+.4f}", (20,y[Q]), xytext=offset,
                     ha="center", textcoords="offset points", fontsize=15)
     ax.set(xlim=(0,50), xticks=range(0,51,10),
-           ylim=(-.05,.089) if gaussian else (-.11,.04))
+           ylim=(-.061,.089) if gaussian else (-.035,.17) if batch else (-.123,.04))
+    ax.set_yticks(np.arange(-.06,.081,.02) if gaussian else
+                  np.arange(0,.16,.05) if batch else np.arange(-.12,.041,.04))
     ax.set_xlabel("Label noise (%)" if gaussian else "Rank reversal (%)",fontsize=20)
     ax.set_ylabel("Extra loss decrease" if gaussian else "Extra return (pp)",fontsize=19)
-    ax.legend(loc="lower left", fontsize=15, frameon=False, handlelength=1.8,
-              handletextpad=.4, labelspacing=.2)
+    # Reserve the lower strip for the legend so it cannot cover the falling tail.
+    ax.legend(loc="lower right", ncol=3, fontsize=14, frameon=False, handlelength=1.5,
+              handletextpad=.35, columnspacing=.85, borderpad=.2, borderaxespad=.4)
 
 
-def tradeoff(ax, d, gaussian):
+def tradeoff(ax, d, gaussian, batch=False):
     ax.grid(True, axis="x", lw=.7, alpha=.18)
     ax.set_xlabel("Gradient variance", fontsize=20, labelpad=6)
     ax.set_ylabel("Clean loss decrease" if gaussian else "Return gain (pp)", fontsize=19)
@@ -91,6 +95,10 @@ def tradeoff(ax, d, gaussian):
         ax.set(xlim=(.2,.84), ylim=(.088,.196), xticks=np.arange(.2,.81,.1),
                yticks=np.arange(.10,.19,.02))
         offsets = [(14, 0), (-22,-31), (-18,31)]
+    elif batch:
+        ax.set(xlim=(.032,.078), ylim=(.552,.761), xticks=np.arange(.04,.08,.01),
+               yticks=np.arange(.56,.76,.04))
+        offsets = [(14,0), (-16,-24), (-12,22)]
     else:
         ax.set(xlim=(.149,.192), ylim=(.532,.612), xticks=np.arange(.15,.191,.01),
                yticks=np.arange(.54,.611,.02))
@@ -101,17 +109,37 @@ def tradeoff(ax, d, gaussian):
         a,b = x.mean(), y.mean()
         for values, limits in ((x, ax.get_xlim()), (y, ax.get_ylim())):
             assert limits[0] < values.min() and values.max() < limits[1]
-        if gaussian:
+        if gaussian or batch:
             ax.scatter(x, y, s=7, color=color, alpha=.25, linewidths=0, zorder=2)
             ax.errorbar(a,b,xerr=x.std(ddof=1),yerr=y.std(ddof=1),fmt="none",
                         ecolor=color,capsize=4,capthick=1.2,lw=1.5,zorder=3)
-        ax.plot(a,b,marker=("o","D","s")[m],ms=5 if gaussian else 8,color=color,zorder=4)
+        ax.plot(a,b,marker=("o","D","s")[m],ms=5 if gaussian or batch else 8,color=color,zorder=4)
         bias = d["bias2"][:,Q,m].mean()
         dx,dy = offsets[m]
         label = f"{method}   {b:.4f}\n" + r"$\mathrm{Bias}^2$" + f" = {bias:.{4 if gaussian else 5}f}"
         ax.annotate(label, (a,b), xytext=(dx,dy), textcoords="offset points", fontsize=14,
                     ha="left" if dx>0 else "right", va="center",
                     arrowprops=dict(arrowstyle="-", color=color, lw=1., shrinkB=6) if dy else None)
+
+
+def panel_layout(ax, key, combined, batch=False):
+    titles = {
+        "geometry": ("a", "Batch geometry (4 × 4)" if batch else "Update geometry"),
+        "sweep": ("b", "Gain vs. Vanilla"),
+        "tradeoff": ("c", "Gain and variance at 20%"),
+    }
+    letter, title = titles[key]
+    box = ax.get_position(original=True)
+    ax.tick_params(labelsize=17, pad=1)
+    ax.grid(False, axis="x")
+    if combined:
+        ax.set_position([box.x0, .237, box.width, .727])
+        ax.xaxis.labelpad = 3
+        ax.text(box.x0 + box.width / 2, .014, f"({letter}) {title}",
+                transform=ax.figure.transFigure, ha="center", va="bottom", fontsize=19)
+    else:
+        ax.set_position([box.x0, .165, box.width, box.height])
+        ax.set_title(title, fontsize=19, pad=7)
 
 
 def main():
@@ -122,18 +150,13 @@ def main():
         if gaussian:
             gaussian_gap(d)
         def draw(ax,key):
-            box = ax.get_position(original=True)
-            ax.set_position([box.x0,.165,box.width,box.height])
-            ax.tick_params(labelsize=17,pad=1)
-            ax.grid(False,axis="x")
-            ax.set_title({"geometry":"(a) Update geometry","sweep":"(b) Gain vs. Vanilla",
-                          "tradeoff":"(c) Gain and variance at 20%"}[key], fontsize=19,pad=7)
             if key == "geometry":
                 fig.draw_geometry(ax,gaussian)
             elif key == "sweep":
                 sweep(ax,d,gaussian)
             else:
                 tradeoff(ax,d,gaussian)
+            panel_layout(ax, key, combined=len(keys) > 1)
         parts = ["geometry","sweep","tradeoff"]
         for suffix,keys in [("method",parts)] + [(k,[k]) for k in parts]:
             path = OUT / f"{name}_{suffix}.png"
