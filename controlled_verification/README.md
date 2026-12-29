@@ -3,9 +3,16 @@
 ## Method figures (recommended)
 
 From the repository root run `bash controlled_verification/run_method.sh`.
-This CPU command creates a fresh `controlled_verification/runs/method_*/` directory.
+This CPU command updates eight PNG files and DTV_Tradeoff_PNG.zip directly
+in `logs/plots/`. The paths below are relative to `logs/plots/dtv_data/` unless
+otherwise specified. Repeating the command replaces the same figure files.
+Set CV_PROJECT_ROOT to the original project when using a temporary source export.
+The optional `--clean-old-runs` flag checks old top-level controlled_verification_run.*
+exports against commit f61077c after the new charts pass verification. It cleans
+duplicate completed runs with matching summaries, preserves their logs, skips
+modified source copies and leaves the tracked controlled_verification tree alone.
 It tries CV_PYTHON, python3 and the project's .venv_jax081 first. If plotting
-packages are missing it uses pip to install wheels into the new run's .deps
+packages are missing it uses pip to install wheels into the reusable logs/.dtv-cache
 directory. That fallback requires package access but does not need ensurepip.
 To choose an existing environment set CV_PYTHON to its absolute Python path.
 
@@ -16,8 +23,9 @@ The earlier reward-flip checks remain in unit tests only for this entry point.
 
 - `summary.csv` lists all three methods at every rate. Gaussian gain is clean
   loss decrease. GRPO gain is the change in clean success in percentage points.
-- `geometry_audit/tradeoff/` contains Gaussian_method.png, Rank_p50_method.png,
-  six standalone panels, DTV_Tradeoff_PNG.zip and gaussian_gap.csv. The middle
+- `logs/plots/` contains Gaussian_method.png, Rank_p50_method.png,
+  six standalone panels and DTV_Tradeoff_PNG.zip. The gap CSV stays in
+  `dtv_data/geometry_audit/tradeoff/gaussian_gap.csv`. The middle
   panel compares gains with Vanilla. Gaussian shading is a paired pointwise 95%
   t interval. At 20%, the right panel shows seed means and +/- one seed SD.
   GRPO is exact. The left panels are single DTV examples (Gaussian seed 0 batch 0

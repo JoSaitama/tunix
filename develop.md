@@ -14188,3 +14188,9 @@ This file tracks engineering changes made in this repository.
 - 新增 my_example/run_sage_policy_parallel.sh，更新 docs/sage.md、develop.md。沿用 seed5、Mismatch-20%、固定 batch 0.2、frequency 2、mesh (1,1)。先同时跑 Batch/Group × β=0/0.5，四组成功后补 Batch/Group × β=0.2。支持 all、priority、extra 三个入口。独立芯片、端口和时间戳目录，检查决策配置、691 步和 1319 题评测。
 - 验证：bash -n 检查启动器和后台脚本；python3 /private/tmp/verify_sage_policy_parallel_1229.py 用真实下游启动脚本和参数解析器、模拟训练及日志，验证三种模式和首轮失败停止逻辑通过。git diff --check 通过。只读核对 worker0 分支、同名文件与环境覆盖状态。
 - 风险：未在节点启动训练。隔离 CPU 测试和启动器模拟不能确认 TPU 峰值显存或准确率。仅提交本次 SAGE 实现、测试、启动器和文档，保留其余本地改动。
+
+## 2026-12-29 — 固定 DTV 论文图输出目录及清理重复副本
+
+- 修改 controlled_verification/run_method.sh、method_run.py、README.md、.gitignore、develop.md，新增 controlled_verification/cleanup_runs.py。验证后发布 8 张 PNG 和 ZIP 至 logs/plots/，统计数据与日志归至 dtv_data/，复用 logs/.dtv-cache/。可选 --clean-old-runs 核对 f61077c 导出源码、成功标志、汇总和逐文件结果，跳过未确认的副本。
+- 本地 bash -n、bash controlled_verification/run_method.sh、带 --clean-old-runs 的模拟目录测试通过。4 个单元测试和 8 张图片验证通过。已验证旧副本清理、保留修改过的源码和无关 PNG。未修改训练。
+- 限制：服务器 SSH 受当前执行环境限制，尚未在服务器执行。原 controlled_verification/runs/ 历史实验不自动删除。

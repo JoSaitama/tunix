@@ -2,6 +2,7 @@
 import csv
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 import numpy as np
@@ -11,8 +12,15 @@ from . import paper_style as style
 
 
 def run():
-    # Set the output root before importing modules that bind their output paths.
-    style.OUT = Path(os.environ["CV_METHOD_OUTPUT"]).resolve()
+    plots = Path(os.environ["CV_METHOD_OUTPUT"]).resolve()
+    plots.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".render-", dir=plots) as tmp:
+        style.OUT = Path(tmp)
+        render(plots)
+
+
+def render(plots):
+    # Import after selecting the staging directory. Publish only verified results.
     from . import gaussian_preview as ga, toy_grpo as gr
     from . import geometry_audit, gain_tradeoff as charts
 
@@ -52,7 +60,16 @@ def run():
                 if image.size != (width, 1560) or round(image.info["dpi"][0]) != 300:
                     raise ValueError(f"Unexpected figure format: {name}")
                 image.verify()
-    print("Verified 8 PNGs at 300 dpi. Summary:", style.OUT / "summary.csv")
+    data = plots / "dtv_data"
+    data.mkdir(exist_ok=True)
+    for name in sorted(expected | {"DTV_Tradeoff_PNG.zip"}):
+        (charts.OUT / name).replace(plots / name)
+    for path in style.OUT.rglob("*"):
+        if path.is_file():
+            dest = data / path.relative_to(style.OUT)
+            dest.parent.mkdir(exist_ok=True, parents=True)
+            path.replace(dest)
+    print("Verified 8 PNGs at 300 dpi. Summary:", data / "summary.csv")
 
 
 if __name__ == "__main__":

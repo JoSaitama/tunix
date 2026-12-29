@@ -1,21 +1,35 @@
 #!/usr/bin/env bash
-# Execute the Method panels from a checkout or an unpacked git archive.
+# Generate the Method panels at fixed paths. Never touch training environments.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 077
-mkdir -p controlled_verification/runs
-run=$(mktemp -d "$PWD/controlled_verification/runs/method_$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
-echo "Run directory: $run"
-trap 'echo "$?" > "$run/exit_code"' EXIT
-export MPLCONFIGDIR="$run/.mpl" MPLBACKEND=Agg PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --clean-old-runs ) ]]; then
+    echo "Usage: bash controlled_verification/run_method.sh [--clean-old-runs]" >&2
+    exit 2
+fi
+root=${CV_PROJECT_ROOT:-$PWD}
+plots="$root/logs/plots"
+data="$plots/dtv_data"
+cache="$root/logs/.dtv-cache"
+mkdir -p "$data" "$cache"
+echo "Figures: $plots"
+trap 'echo "$?" > "$data/exit_code"' EXIT
+export MPLCONFIGDIR="$cache/mpl" MPLBACKEND=Agg PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
-export CV_METHOD_OUTPUT="$run"
+export CV_METHOD_OUTPUT="$plots"
 plot_python() {
-    local candidate installer=""
-    for candidate in "${CV_PYTHON:-}" python3 "$PWD/.venv_jax081/bin/python" "$HOME/Project_8k/tunix/.venv_jax081/bin/python"; do
+    local candidate installer="" tag deps
+    for candidate in "${CV_PYTHON:-}" python3 "$root/.venv_jax081/bin/python"; do
         [[ -n "$candidate" ]] && command -v "$candidate" >/dev/null || continue
-        if "$candidate" -c 'import numpy, matplotlib.pyplot, PIL.Image' >/dev/null 2>&1; then
-            echo "$candidate"
+        if "$candidate" -c 'import numpy, matplotlib, PIL.Image' >/dev/null 2>&1; then
+            py=$candidate
+            return 0
+        fi
+        tag=$("$candidate" -c 'import sys; print(sys.implementation.cache_tag)') || continue
+        deps="$cache/$tag"
+        if [[ -d "$deps" ]] && PYTHONPATH="$deps" "$candidate" -c 'import numpy, matplotlib, PIL.Image' >/dev/null 2>&1; then
+            export PYTHONPATH="$deps${PYTHONPATH:+:$PYTHONPATH}"
+            py=$candidate
             return 0
         fi
         if [[ -z "$installer" ]] && "$candidate" -m pip --version >/dev/null 2>&1; then
@@ -26,20 +40,21 @@ plot_python() {
         echo "Set CV_PYTHON to a Python with NumPy, Matplotlib and Pillow, or one with pip." >&2
         return 1
     fi
-    # --target keeps the worker Python unchanged and needs no venv/ensurepip.
-    "$installer" -m pip install --disable-pip-version-check --only-binary=:all: \
-        --target "$run/.deps" 'numpy>=1.24' 'matplotlib>=3.7' 'Pillow>=9' >&2 || return 1
-    echo "$installer"
+    py=$installer
+    tag=$("$py" -c 'import sys; print(sys.implementation.cache_tag)')
+    "$py" -m pip install --disable-pip-version-check --only-binary=:all: --upgrade \
+        --target "$cache/$tag" 'numpy>=1.24' 'matplotlib>=3.7' 'Pillow>=9'
+    export PYTHONPATH="$cache/$tag${PYTHONPATH:+:$PYTHONPATH}"
 }
 run_method() {
     local py
-    py=$(plot_python) || return 1
-    if [[ -d "$run/.deps" ]]; then
-        export PYTHONPATH="$run/.deps${PYTHONPATH:+:$PYTHONPATH}"
-    fi
+    plot_python
     "$py" -c 'import sys,numpy,matplotlib,PIL; print(sys.executable,sys.version,numpy.__version__,matplotlib.__version__,PIL.__version__)'
     "$py" -m unittest -v controlled_verification.test_toy_grpo
     "$py" -m controlled_verification.method_run
+    if [[ ${1:-} == --clean-old-runs ]]; then
+        "$py" -m controlled_verification.cleanup_runs "$root"
+    fi
 }
-run_method 2>&1 | tee "$run/run.log"
-echo "Completed: $run/geometry_audit/tradeoff"
+run_method "$@" 2>&1 | tee "$data/run.log"
+echo "Completed: $plots/DTV_Tradeoff_PNG.zip"

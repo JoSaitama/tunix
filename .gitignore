@@ -37,3 +37,10 @@ wandb/
 # large HF/LoRA artifacts
 google/gemma-3-1b-it-lora/
 **/*.safetensors
+
+# Generated DTV verification plots and the reusable plotting environment
+/logs/.dtv-cache/
+/logs/plots/dtv_data/
+/logs/plots/Gaussian_*.png
+/logs/plots/Rank_p50_*.png
+/logs/plots/DTV_Tradeoff_PNG.zip
