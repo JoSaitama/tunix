@@ -1,4 +1,5 @@
 """Paired 4 x 4 rank-reversal extension. Original one-group results stay separate."""
+import argparse
 import csv
 import os
 from math import comb
@@ -6,6 +7,7 @@ from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 
 import numpy as np
+from PIL import Image
 
 if __package__:
     from . import toy_grpo as toy, gain_tradeoff as charts
@@ -40,7 +42,25 @@ def mixture(rates):
     return w
 
 
-def experiment(percent):
+def utility_moments(pi, g, masks):
+    """One-step utility of retaining one rollout, with fixed advantages and denominator."""
+    size = g.shape[1]
+    full = g.mean(axis=1)
+    without = (full[:, None] - g/size).reshape(-1, g.shape[-1])
+    def gain(u):
+        return 100*(toy.success(pi, toy.ETA*u)-pi[:2].sum())
+
+    utility = gain(full)[:, None] - gain(without).reshape(-1, size)
+    harmful = utility < -1e-12
+    rows = []
+    for keep in masks:
+        fixed = (g * keep[..., None]).mean(axis=1)
+        rows.append([(~keep).mean(), ((~keep) & harmful).mean(), (keep & harmful).mean(),
+                     (utility * ~keep).mean(), (utility * keep).mean(), gain(fixed).mean()])
+    return rows
+
+
+def experiment(percent, audit=None):
     num = np.array([percent]*2 + [100-percent]*2)
     pi = num/200
     target = pi*(np.array([1,1,0,0])-percent/100)
@@ -54,6 +74,7 @@ def experiment(percent):
         ids = 2*rng.choice(256, size=(SAMPLES,4), p=mass[0,::2])
         order = rng.random(ids.shape).argsort(axis=1)
         by_k = []
+        audit_by_k = []
         for k in range(5):
             ix = ids + (order < k)
             g = all_g[ix].reshape(-1,16,4)
@@ -61,6 +82,8 @@ def experiment(percent):
                      *(m[ix].reshape(-1,16) for m in group_masks)]
             if k == 1 and seed == 0:
                 example = (pi, g[0], masks[1][0])
+            if audit is not None:
+                audit_by_k.append(utility_moments(pi, g, masks[1:3]))
             stats = []
             lengths = toy.norm(g)
             for mask in masks:
@@ -82,6 +105,9 @@ def experiment(percent):
         v = s[:,:,4] - (avg**2).sum(-1)
         b = ((avg-target)**2).sum(-1)
         np.testing.assert_allclose(v+b,s[:,:,11],atol=1e-12)
+        if audit is not None:
+            # Pool weighted counts before dividing by the kept/removed mass.
+            audit.append(np.einsum("k,kmd->md", w[charts.Q], audit_by_k))
         results.append(dict(gain=s[:,:,5],variance=v,bias2=b,drop=s[:,:,6],
                             cancellation=s[:,:,7]/s[:,:,8],cosine=s[:,:,9]/s[:,:,10]))
     return {key:np.stack([r[key] for r in results]) for key in results[0]}, example
@@ -92,8 +118,9 @@ def run(out):
     data.mkdir(parents=True,exist_ok=True)
     with (data/"batch_rank.csv").open("w", newline="") as f:
         writer=csv.writer(f)
+        audit = []
         for p in (20,50,80):
-            d, example = experiment(p)
+            d, example = experiment(p, audit if p == 50 else None)
             if p == 50:
                 plotdata = d,example
             if p == 20:
@@ -105,6 +132,14 @@ def run(out):
                                      *(v[:,i,j].mean() for v in d.values())])
             print(p, "20% gains",d["gain"][:,charts.Q,:].mean(0))
     d,example = plotdata
+    with (data/"grpo_utility.csv").open("w",newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["p","rate","method","drop","harmful_removed","harmful_kept",
+                         "utility_removed_pp","utility_kept_pp","fixed_B_gain_pp"])
+        for j,(drop,neg_out,neg_in,u_out,u_in,fixed) in enumerate(np.mean(audit,axis=0),1):
+            np.testing.assert_allclose(drop,d["drop"][:,charts.Q,j].mean())
+            writer.writerow([50,st.RATES[charts.Q],METHODS[j],drop,neg_out/drop,neg_in/(1-drop),
+                             u_out/drop,u_in/(1-drop),fixed])
     return d,example
 
 
@@ -122,7 +157,7 @@ def single_group_scan(out):
                 writer.writerow([p, q, *row])
 
 
-def plot(out, d, example):
+def plot(out, d, example, *, standalone_only=False):
     def draw(ax, key):
         if key == "geometry":
             charts.fig.draw_geometry(ax,False,example)
@@ -132,22 +167,46 @@ def plot(out, d, example):
             charts.tradeoff(ax,d,False,batch=True)
         charts.panel_layout(ax, key, combined=len(parts) > 1, batch=True)
     keys = ["geometry","sweep","tradeoff"]
-    for suffix, parts in [("method",keys)]+[(key,[key]) for key in keys]:
-        st._save(out/f"Rank_batch_p50_{suffix}.png",parts,draw,len(parts))
+    panels = [(key, [key]) for key in keys]
+    if not standalone_only:
+        panels.insert(0, ("method", keys))
+    files = []
+    for suffix, parts in panels:
+        path = out / f"Rank_batch_p50_{suffix}.png"
+        st._save(path, parts, draw, len(parts))
+        files.append(path)
+    return files
 
 
 def main():
-    # Reuse the matching Gaussian figures from the standard Method runner.
-    if not (PLOTS/"Gaussian_method.png").is_file():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--grpo-only", action="store_true", help="Export three standalone GRPO PNGs for LaTeX")
+    args = parser.parse_args()
+    if not args.grpo_only and not (PLOTS/"Gaussian_method.png").is_file():
         raise FileNotFoundError("Run controlled_verification/run_method.sh first.")
     d,example = run(PLOTS)
-    single_group_scan(PLOTS)
-    plot(PLOTS,d,example)
-    with ZipFile(PLOTS/"DTV_Batch_PNG.zip","w",compression=ZIP_DEFLATED) as z:
-        for name in ("Gaussian","Rank_batch_p50"):
-            for part in ("method","geometry","sweep","tradeoff"):
-                file = PLOTS/f"{name}_{part}.png"
-                z.write(file, file.name)
+    if not args.grpo_only:
+        single_group_scan(PLOTS)
+    files = plot(PLOTS, d, example, standalone_only=args.grpo_only)
+    archive = "DTV_GRPO_PNG.zip" if args.grpo_only else "DTV_Batch_PNG.zip"
+    if not args.grpo_only:
+        files.extend(PLOTS / f"Gaussian_{part}.png"
+                     for part in ("method", "geometry", "sweep", "tradeoff"))
+    with ZipFile(PLOTS / archive, "w", compression=ZIP_DEFLATED) as z:
+        for file in files:
+            z.write(file, file.name)
+            print("PNG:", file)
+    if args.grpo_only:
+        expected = {f"Rank_batch_p50_{key}.png" for key in ("geometry", "sweep", "tradeoff")}
+        with ZipFile(PLOTS / archive) as z:
+            if sorted(z.namelist()) != sorted(expected):
+                raise ValueError("Expected exactly three standalone Toy GRPO figures")
+            for name in expected:
+                with z.open(name) as stream, Image.open(stream) as img:
+                    if img.size != (1770, 1560) or round(img.info["dpi"][0]) != 300:
+                        raise ValueError(f"Unexpected figure format: {name}")
+                    img.verify()
+        print("Verified 3 standalone GRPO PNGs at 300 dpi.")
 
 
 if __name__ == "__main__":

@@ -40,7 +40,7 @@ def draw_geometry(ax, is_gauss, batch_example=None):
         g, ref = samples @ basis, clean @ basis
         bounds=(-.088,.092,-.066,.096)
         ticks=([-.05,0,.05],[-.05,0,.05])
-        labels=(r"$u_1$",r"$u_2$")
+        labels=("Gradient-aligned component", "Orthogonal component")
         def surface(x):
             return gr.success(pi,x.reshape(-1,2)@basis.T).reshape(x.shape[:2])
     else:
@@ -63,25 +63,39 @@ def draw_geometry(ax, is_gauss, batch_example=None):
             return gr.success(pi,x.reshape(-1,2)@basis.T).reshape(x.shape[:2])
     X,Y=np.meshgrid(np.linspace(*bounds[:2],200),np.linspace(*bounds[2:],180))
     Z=surface(np.stack((X,Y),-1))
-    ax.contour(X,Y,Z,levels=12,colors="#BBBBBB",linewidths=.84)
+    ax.contour(X,Y,Z,levels=12,colors="#CECECE" if batch_example is not None else "#BBBBBB",linewidths=.84)
     ax.set(xlim=bounds[:2],ylim=bounds[2:],xticks=ticks[0],yticks=ticks[1],
            xlabel=labels[0],ylabel=labels[1])
     ax.xaxis.labelpad=1
     ax.yaxis.labelpad=1
+    if batch_example is not None:
+        ax.xaxis.label.set_size(18)
+        ax.yaxis.label.set_size(17)
+        ax.axvline(0, color="#929292", lw=.8, zorder=1)
+        ax.axhline(0, color="#929292", lw=.8, zorder=1)
     def arrow(v,color,width,head,z):
-        ax.annotate("",xy=.1*v,xytext=(0,0),arrowprops=dict(
+        ax.annotate("",xy=(ga.ETA if is_gauss else gr.ETA)*v,xytext=(0,0),arrowprops=dict(
             arrowstyle="-|>",lw=width,color=color,mutation_scale=head,shrinkA=0,shrinkB=0),zorder=z)
     for v,k in zip(g,keep):
-        arrow(v,"#999999" if k else RED,1.25,12,2)
+        if np.linalg.norm(v) > 1e-12:
+            arrow(v,"#999999" if k else RED,1.25,12,2)
+    if batch_example is not None:
+        # Multiplicities of coincident nonzero arrows in the projected batch.
+        directions, counts = np.unique(g.round(12), axis=0, return_counts=True)
+        for v, n in zip(directions, counts):
+            if n > 1 and np.linalg.norm(v) > 1e-12:
+                ax.annotate(r"$\times %d$" % n, gr.ETA*v, xytext=(2,3),
+                            textcoords="offset points", fontsize=13, color=GREY)
     for vector,color,z in [(ref,"black",5),(g[keep].mean(0),D,6),(g.mean(0),V,7)]:
         arrow(vector,color,2.7,18,z)
     ax.scatter([0],[0],c="black",s=17,zorder=8)
     if not is_gauss and batch_example is None:
         ax.text(.038,.028,r"$\times 2$",color=RED,fontsize=15)
-    keys=[("Clean" if is_gauss or batch_example is not None else "Clean proj.","black"),("Vanilla",V),("DTV",D),
+    reference = "Population gradient" if batch_example is not None else ("Clean" if is_gauss else "Clean proj.")
+    keys=[(reference,"black"),("Vanilla",V),("DTV",D),
           ("Kept","#999999"),("Filtered",RED)]
     ax.legend(handles=[plt.Line2D([],[],color=c,label=n,lw=2) for n,c in keys],
-              loc="lower right",fontsize=15,
+              loc="lower right",fontsize=14 if batch_example is not None else 15,
               handlelength=1.1,handletextpad=.4,labelspacing=.16,borderpad=.25,
               framealpha=.90,edgecolor="none",borderaxespad=.25)
 

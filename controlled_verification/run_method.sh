@@ -3,8 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 077
-if [[ $# -gt 1 || ( $# -eq 1 && $1 != --clean-old-runs && $1 != --batch-study ) ]]; then
-    echo "Usage: bash controlled_verification/run_method.sh [--clean-old-runs | --batch-study]" >&2
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --clean-old-runs && $1 != --batch-study && $1 != --grpo-only ) ]]; then
+    echo "Usage: bash controlled_verification/run_method.sh [--grpo-only | --clean-old-runs | --batch-study]" >&2
     exit 2
 fi
 root=${CV_PROJECT_ROOT:-$PWD}
@@ -51,6 +51,10 @@ run_method() {
     plot_python
     "$py" -c 'import sys,numpy,matplotlib,PIL; print(sys.executable,sys.version,numpy.__version__,matplotlib.__version__,PIL.__version__)'
     "$py" -m unittest -v controlled_verification.test_toy_grpo
+    if [[ ${1:-} == --grpo-only ]]; then
+        "$py" -m controlled_verification.batch_rank --grpo-only
+        return
+    fi
     "$py" -m controlled_verification.method_run
     if [[ ${1:-} == --batch-study ]]; then
         "$py" -m controlled_verification.batch_rank
@@ -60,7 +64,9 @@ run_method() {
     fi
 }
 run_method "$@" 2>&1 | tee "$data/run.log"
-if [[ ${1:-} == --batch-study ]]; then
+if [[ ${1:-} == --grpo-only ]]; then
+    echo "Completed: $plots/DTV_GRPO_PNG.zip"
+elif [[ ${1:-} == --batch-study ]]; then
     echo "Completed: $plots/DTV_Batch_PNG.zip"
 else
     echo "Completed: $plots/DTV_Tradeoff_PNG.zip"

@@ -1,6 +1,51 @@
 # DTV controlled verification
 
-## Method figures (recommended)
+## Toy GRPO for the Method section
+
+Run `bash controlled_verification/run_method.sh --grpo-only` from the repo root.
+The CPU runner writes `logs/plots/DTV_GRPO_PNG.zip` containing exactly three
+standalone PNGs. The same files are available in `logs/plots/` for LaTeX.
+Panel letters, titles and captions belong in the manuscript. Specify that
+gains are measured in percentage points of expected success probability.
+
+| File | Horizontal axis | Vertical axis |
+| --- | --- | --- |
+| `Rank_batch_p50_geometry.png` | Gradient-aligned component | Orthogonal component |
+| `Rank_batch_p50_sweep.png` | Rank reversal probability (%) | Gain over Vanilla |
+| `Rank_batch_p50_tradeoff.png` | Gradient variance | One-step gain |
+
+Previous combined figures and other experiments are left in place. The CSV includes three
+initial success probabilities. All plotted panels use 50% (p50).
+
+**Suggested caption.** Toy GRPO with four groups of four rollouts sharing one
+policy. We compute advantages within groups before scoring across the batch.
+(a) One batch with one selected group, projected onto the true success gradient
+and the orthogonal component of the Vanilla step. (b) Extra one-step success
+gain over Vanilla as the probability of selecting each group for reward rank
+reversal varies. Shading gives pointwise paired 95% confidence intervals.
+(c) At 20% selection probability, success gain from the initial policy versus
+gradient estimator variance. Dots represent 30 seed estimates and bars show
+one standard deviation across seeds. Gains use percentage points (pp).
+
+- In (a), arrows show signed logit steps along two unit vectors. The true
+  gradient of expected binary success sets the horizontal direction and is
+  used only for evaluation. The vertical coordinate is a signed projection.
+  Scoring and evaluation use all four logits. Repeated arrows are marked
+  with their multiplicity and zero vectors have no visible shaft.
+- In (b), selecting a tied group may leave rewards unchanged. At each rate,
+  subtract the Vanilla ordinate in (c) from a method's ordinate at that same
+  rate to obtain its excess gain. Panel (c) displays only the 20% slice.
+  Variance is the trace of the covariance across batch gradient estimates
+  before scaling by the learning rate. Squared bias uses the true gradient.
+- `logs/plots/dtv_data/grpo_utility.csv` compares success after the Vanilla step
+  with success after zeroing one rollout's contribution. Other advantages
+  and the denominator of 16 stay fixed. Negative differences identify rollouts
+  whose inclusion lowers one-step success. Fractions condition on removed or
+  kept status, pooling weighted counts across strata and seeds. The fixed-B
+  column applies the full mask with denominator 16. These diagnostics describe
+  one policy state and do not measure long-term rollout value.
+
+## Earlier Gaussian and single-group Method figures
 
 From the repository root run `bash controlled_verification/run_method.sh`.
 This CPU command updates eight PNG files and DTV_Tradeoff_PNG.zip directly

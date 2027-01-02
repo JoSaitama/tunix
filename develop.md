@@ -14206,3 +14206,9 @@ This file tracks engineering changes made in this repository.
 - 更新 controlled_verification/gain_tradeoff.py、batch_rank.py、geometry_figures.py 和 develop.md。三联图编号和标题统一放在横轴下，单图保留无编号标题。Geometry 和 Sweep 图例移至右下，缩短竖向参考线避免文字遮挡。
 - 验证：运行 bash controlled_verification/run_method.sh --batch-study，检查 Gaussian、单组及 4×4 图，两个 ZIP 均含 8 张 300 DPI PNG，与独立文件相同。summary、batch_rank、single_rank_grid 三份 CSV 的校验值未变。
 - 仅本地生成，尚未推送或更新服务器目录。为给右下角图例留空间，调整了 sweep 纵轴范围，未修改实验数据。
+
+## 2027-01-02 — ICML Toy GRPO 独立子图
+
+- 修改 controlled_verification/{README.md,batch_rank.py,gain_tradeoff.py,geometry_figures.py,run_method.sh}、.gitignore 和 develop.md。--grpo-only 在 logs/plots 仅导出三张独立 p50 PNG 及 DTV_GRPO_PNG.zip，按讨论简化六个坐标轴及参考梯度图例，标题、编号和增益单位留给 LaTeX。同步发布固定分母逐 rollout 效用统计到 dtv_data/grpo_utility.csv。
+- 两个工作目录均运行 bash controlled_verification/run_method.sh --grpo-only，4 项单元测试通过。核验 ZIP 仅有 geometry、sweep、tradeoff 三张 1770 × 1560、300 DPI PNG，目检无标题、裁切和文字遮挡。shasum -c 核对 batch_rank.csv 与 grpo_utility.csv 均和改图前一致。bash -n 与 git diff --check 通过。
+- 本地 CPU 模拟，未访问 TPU 或更改模型训练。增益仍为百分点，历史三联图文件若存在会保留，不打进本次 ZIP。
