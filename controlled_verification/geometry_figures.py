@@ -25,7 +25,7 @@ def _update_inset(ax, updates):
     x, y, width = -.0025, -.010, .030
     # Main axes use equal data scales. Specify the inset in those same units.
     side = zoom * width
-    left = ax.get_xlim()[1] - side - .004
+    left = ax.get_xlim()[0] + .004
     bottom = ax.get_ylim()[1] - side - .004
     inset = ax.inset_axes([left, bottom, side, side], transform=ax.transData, zorder=9)
     inset.set(xlim=(x, x + width), ylim=(y, y + width), xticks=[], yticks=[])
@@ -42,7 +42,7 @@ def _update_inset(ax, updates):
                fontsize=11, color="#555555", transform=inset.transAxes)
     ax.add_patch(Rectangle((x, y), width, width, fill=False, ls=(0, (3, 2)),
                            lw=.85, ec="#808080", zorder=2.4))
-    ax.add_artist(ConnectionPatch((x + width, y + width), (left, bottom),
+    ax.add_artist(ConnectionPatch((x, y + width), (left + side, bottom),
                                   "data", "data", axesA=ax, axesB=ax,
                                   color="#888888", lw=.85, zorder=2.3))
 
@@ -66,7 +66,7 @@ def draw_geometry(ax, is_gauss, batch_example=None):
         basis = np.column_stack((e1, residual / np.linalg.norm(residual)))
         np.testing.assert_allclose(basis.T @ basis, np.eye(2), atol=1e-12)
         g, ref = samples @ basis, clean @ basis
-        bounds=(-.085,.113,-.072,.1062)
+        bounds=(-.088,.092,-.066,.096)
         ticks=([-.05,0,.05],[-.05,0,.05])
         labels=("Gradient-aligned component", "Orthogonal component")
         def surface(x):
@@ -116,10 +116,8 @@ def draw_geometry(ax, is_gauss, batch_example=None):
         directions, counts = np.unique(g.round(12), axis=0, return_counts=True)
         for v, n in zip(directions, counts):
             if n > 1 and np.linalg.norm(v) > 1e-12:
-                upper = gr.ETA * v[1] > .05
-                ax.annotate(r"$\times %d$" % n, gr.ETA*v, xytext=(-4,1) if upper else (2,3),
-                            ha="right" if upper else "left", textcoords="offset points",
-                            fontsize=13, color=GREY)
+                ax.annotate(r"$\times %d$" % n, gr.ETA*v, xytext=(2,3),
+                            textcoords="offset points", fontsize=13, color=GREY)
     updates = [(ref,"black",5),(g[keep].mean(0),D,6),(g.mean(0),V,7)]
     if batch_example is not None:
         _update_inset(ax, updates)

@@ -14218,3 +14218,9 @@ This file tracks engineering changes made in this repository.
 - 变更 controlled_verification/{geometry_figures.py,gain_tradeoff.py,paper_style.py} 与 develop.md。4×4 Geometry 右上角绘制 Zoom 2.0× 正方形，复用三根更新向量，移动上方重叠计数，透明图例。三张图统一使用淡灰横网格，同时淡化成功率等高线和 20% 参考线。
 - 验证 bash controlled_verification/run_method.sh --grpo-only 通过 4 项单测、3 张独立 PNG 与 ZIP 格式校验。shasum -c 确认 batch_rank.csv、grpo_utility.csv 与改图前完全一致。Matplotlib 实测两轴放大倍率均为 2.0，方框不遮挡 ×2，目视检查三张单图，git diff --check 通过。
 - 范围限于本地 CPU 出图。局部图只包含 population gradient、Vanilla 和 DTV，位置适配当前 p50 示例。若更换样例需重查放大区域及标注。未改训练代码或访问 TPU。
+
+## 2027-01-02 — 更正 Toy GRPO 放大框位置与 20% 参考线
+
+- 修改 controlled_verification/geometry_figures.py、controlled_verification/gain_tradeoff.py 和 develop.md。将 Zoom 2.0× 移至左上角，恢复两处重合计数的右侧标注。Sweep 20% 参考线贯穿纵轴全高，两个收益值分列两侧，透明图例留出线的通道。
+- bash controlled_verification/run_method.sh --grpo-only 通过 4 项测试与 3 张独立 PNG 校验。Matplotlib 核验左上角正方形两轴均为 2 倍，参考线与上下边界齐平且避开图例及数值。shasum -c 核对 batch_rank.csv、grpo_utility.csv 和 tradeoff PNG 完全一致。git diff --check 通过。
+- 仅在本地 CPU 核验当前论文图。未更改训练或连接节点，服务器字体若不同，文字间距可能略有区别。

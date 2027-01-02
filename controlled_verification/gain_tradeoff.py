@@ -62,7 +62,7 @@ def gaussian_gap(d):
 
 def sweep(ax, d, gaussian, batch=False):
     ax.axhline(0, color=st.BLUE, lw=1.9, ls=(0,(6,3)), label="Vanilla")
-    ax.axvline(20, ymin=.13, ymax=.74 if batch else 1, color=st.GRAY, ls=":", lw=1,
+    ax.axvline(20, ymin=0 if batch else .13, color=st.GRAY, ls=":", lw=1,
                alpha=st.GRPO_GRID["alpha"] if batch else 1.)
     x = 100 * st.RATES
     for m, marker in [(1,"o"), (2,"s")]:
@@ -74,9 +74,14 @@ def sweep(ax, d, gaussian, batch=False):
             ax.fill_between(x, y-half, y+half, color=c, alpha=.23, lw=0)
         ax.plot(x, y, color=c, label=METHODS[m], lw=1.9, ls="-" if m==1 else "--",
                 markevery=[Q], marker=marker, mec="white", mew=.65, ms=8)
-        offset = (0,17 if batch else 13) if m==2 else ((12,-25) if gaussian or batch else (0,-27))
+        if batch:
+            # Keep the full-height guide clear of both numeric labels.
+            offset, align = ((-6, 10), "right") if m == 2 else ((6, -21), "left")
+        else:
+            offset = (0, 13) if m == 2 else ((12, -25) if gaussian else (0, -27))
+            align = "center"
         ax.annotate(f"{y[Q]:+.4f}", (20,y[Q]), xytext=offset,
-                    ha="center", textcoords="offset points", fontsize=15)
+                    ha=align, textcoords="offset points", fontsize=15)
     ax.set(xlim=(0,50), xticks=range(0,51,10),
            ylim=(-.061,.089) if gaussian else (-.035,.17) if batch else (-.123,.04))
     ax.set_yticks(np.arange(-.06,.081,.02) if gaussian else
@@ -88,8 +93,10 @@ def sweep(ax, d, gaussian, batch=False):
         ax.set_xlabel("Label noise (%)" if gaussian else "Rank reversal (%)",fontsize=20)
         ax.set_ylabel("Extra loss decrease" if gaussian else "Extra return (pp)",fontsize=19)
     # Reserve the lower strip for the legend so it cannot cover the falling tail.
+    # Put the 20% guide in the gap between Vanilla and DTV.
+    layout = dict(mode="expand", bbox_to_anchor=(.08, 0, .92, 1)) if batch else {}
     ax.legend(loc="lower right", ncol=3, fontsize=14, frameon=False, handlelength=1.5,
-              handletextpad=.35, columnspacing=.85, borderpad=.2, borderaxespad=.4)
+              handletextpad=.35, columnspacing=.85, borderpad=.2, borderaxespad=.4, **layout)
 
 
 def tradeoff(ax, d, gaussian, batch=False):
