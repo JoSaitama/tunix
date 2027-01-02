@@ -62,7 +62,8 @@ def gaussian_gap(d):
 
 def sweep(ax, d, gaussian, batch=False):
     ax.axhline(0, color=st.BLUE, lw=1.9, ls=(0,(6,3)), label="Vanilla")
-    ax.axvline(20, ymin=.13, ymax=.74 if batch else 1, color=st.GRAY, ls=":", lw=1)
+    ax.axvline(20, ymin=.13, ymax=.74 if batch else 1, color=st.GRAY, ls=":", lw=1,
+               alpha=st.GRPO_GRID["alpha"] if batch else 1.)
     x = 100 * st.RATES
     for m, marker in [(1,"o"), (2,"s")]:
         c = st.STYLES[METHODS[m]][0]
@@ -132,6 +133,7 @@ def panel_layout(ax, key, combined, batch=False):
     ax.tick_params(labelsize=17, pad=1)
     ax.grid(False, axis="x")
     if batch:
+        ax.grid(True, axis="y", **st.GRPO_GRID)
         # LaTeX supplies the panel labels and captions in the paper.
         ax.set_position([box.x0, .17, box.width, .80])
         ax.tick_params(labelsize=16)

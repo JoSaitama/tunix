@@ -11,6 +11,8 @@ import numpy as np
 OUT = Path(__file__).resolve().parent / "results"
 W, H = 5.9, 5.2
 BLUE, ORANGE, RED, GRAY = "#1F5AA6", "#F28E2B", "#D62728", "#4D4D4D"
+# Shared by the three standalone 4 x 4 GRPO panels.
+GRPO_GRID = dict(color="#DCDCDC", linewidth=.7, alpha=.38)
 STYLES = {
     "Vanilla": (BLUE, "#BDD7F7", "-"),
     "DTV": (ORANGE, "#FAD7A0", "-"),

@@ -6,7 +6,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.ticker import MaxNLocator
-from matplotlib.patches import Patch
+from matplotlib.patches import ConnectionPatch, Patch, Rectangle
 
 if __package__:
     from .geometry_audit import ga, gr, st, RATES, OUT
@@ -17,6 +17,34 @@ else:
 
 V,D,RED,GREY=st.BLUE,st.ORANGE,st.RED,st.GRAY
 FIX="#19805F"
+
+
+def _update_inset(ax, updates):
+    """Magnify the same projected logit steps without rescaling individual arrows."""
+    zoom = 2.0
+    x, y, width = -.0025, -.010, .030
+    # Main axes use equal data scales. Specify the inset in those same units.
+    side = zoom * width
+    left = ax.get_xlim()[1] - side - .004
+    bottom = ax.get_ylim()[1] - side - .004
+    inset = ax.inset_axes([left, bottom, side, side], transform=ax.transData, zorder=9)
+    inset.set(xlim=(x, x + width), ylim=(y, y + width), xticks=[], yticks=[])
+    for spine in inset.spines.values():
+        spine.set(color="#777777", linewidth=.8)
+    inset.axhline(0, color="#CCCCCC", lw=.7)
+    inset.axvline(0, color="#CCCCCC", lw=.7)
+    for vector, color, z in updates:
+        inset.annotate("", xy=gr.ETA * vector, xytext=(0, 0), zorder=z,
+                       arrowprops=dict(arrowstyle="-|>", lw=2.5, color=color,
+                                       mutation_scale=16, shrinkA=0, shrinkB=0))
+    inset.scatter([0], [0], c="black", s=13, zorder=8)
+    inset.text(.93, .92, f"Zoom {zoom:.1f}×", ha="right", va="top",
+               fontsize=11, color="#555555", transform=inset.transAxes)
+    ax.add_patch(Rectangle((x, y), width, width, fill=False, ls=(0, (3, 2)),
+                           lw=.85, ec="#808080", zorder=2.4))
+    ax.add_artist(ConnectionPatch((x + width, y + width), (left, bottom),
+                                  "data", "data", axesA=ax, axesB=ax,
+                                  color="#888888", lw=.85, zorder=2.3))
 
 
 def draw_geometry(ax, is_gauss, batch_example=None):
@@ -38,7 +66,7 @@ def draw_geometry(ax, is_gauss, batch_example=None):
         basis = np.column_stack((e1, residual / np.linalg.norm(residual)))
         np.testing.assert_allclose(basis.T @ basis, np.eye(2), atol=1e-12)
         g, ref = samples @ basis, clean @ basis
-        bounds=(-.088,.092,-.066,.096)
+        bounds=(-.085,.113,-.072,.1062)
         ticks=([-.05,0,.05],[-.05,0,.05])
         labels=("Gradient-aligned component", "Orthogonal component")
         def surface(x):
@@ -63,7 +91,11 @@ def draw_geometry(ax, is_gauss, batch_example=None):
             return gr.success(pi,x.reshape(-1,2)@basis.T).reshape(x.shape[:2])
     X,Y=np.meshgrid(np.linspace(*bounds[:2],200),np.linspace(*bounds[2:],180))
     Z=surface(np.stack((X,Y),-1))
-    ax.contour(X,Y,Z,levels=12,colors="#CECECE" if batch_example is not None else "#BBBBBB",linewidths=.84)
+    if batch_example is not None:
+        ax.contour(X, Y, Z, levels=np.arange(.472, .533, .004), colors="#CECECE",
+                   linewidths=.84, alpha=st.GRPO_GRID["alpha"])
+    else:
+        ax.contour(X, Y, Z, levels=12, colors="#BBBBBB", linewidths=.84)
     ax.set(xlim=bounds[:2],ylim=bounds[2:],xticks=ticks[0],yticks=ticks[1],
            xlabel=labels[0],ylabel=labels[1])
     ax.xaxis.labelpad=1
@@ -84,9 +116,14 @@ def draw_geometry(ax, is_gauss, batch_example=None):
         directions, counts = np.unique(g.round(12), axis=0, return_counts=True)
         for v, n in zip(directions, counts):
             if n > 1 and np.linalg.norm(v) > 1e-12:
-                ax.annotate(r"$\times %d$" % n, gr.ETA*v, xytext=(2,3),
-                            textcoords="offset points", fontsize=13, color=GREY)
-    for vector,color,z in [(ref,"black",5),(g[keep].mean(0),D,6),(g.mean(0),V,7)]:
+                upper = gr.ETA * v[1] > .05
+                ax.annotate(r"$\times %d$" % n, gr.ETA*v, xytext=(-4,1) if upper else (2,3),
+                            ha="right" if upper else "left", textcoords="offset points",
+                            fontsize=13, color=GREY)
+    updates = [(ref,"black",5),(g[keep].mean(0),D,6),(g.mean(0),V,7)]
+    if batch_example is not None:
+        _update_inset(ax, updates)
+    for vector,color,z in updates:
         arrow(vector,color,2.7,18,z)
     ax.scatter([0],[0],c="black",s=17,zorder=8)
     if not is_gauss and batch_example is None:
@@ -97,7 +134,7 @@ def draw_geometry(ax, is_gauss, batch_example=None):
     ax.legend(handles=[plt.Line2D([],[],color=c,label=n,lw=2) for n,c in keys],
               loc="lower right",fontsize=14 if batch_example is not None else 15,
               handlelength=1.1,handletextpad=.4,labelspacing=.16,borderpad=.25,
-              framealpha=.90,edgecolor="none",borderaxespad=.25)
+              frameon=batch_example is None,framealpha=.90,edgecolor="none",borderaxespad=.25)
 
 
 def read_audit(setting):

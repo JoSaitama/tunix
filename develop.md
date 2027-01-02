@@ -14212,3 +14212,9 @@ This file tracks engineering changes made in this repository.
 - 修改 controlled_verification/{README.md,batch_rank.py,gain_tradeoff.py,geometry_figures.py,run_method.sh}、.gitignore 和 develop.md。--grpo-only 在 logs/plots 仅导出三张独立 p50 PNG 及 DTV_GRPO_PNG.zip，按讨论简化六个坐标轴及参考梯度图例，标题、编号和增益单位留给 LaTeX。同步发布固定分母逐 rollout 效用统计到 dtv_data/grpo_utility.csv。
 - 两个工作目录均运行 bash controlled_verification/run_method.sh --grpo-only，4 项单元测试通过。核验 ZIP 仅有 geometry、sweep、tradeoff 三张 1770 × 1560、300 DPI PNG，目检无标题、裁切和文字遮挡。shasum -c 核对 batch_rank.csv 与 grpo_utility.csv 均和改图前一致。bash -n 与 git diff --check 通过。
 - 本地 CPU 模拟，未访问 TPU 或更改模型训练。增益仍为百分点，历史三联图文件若存在会保留，不打进本次 ZIP。
+
+## 2027-01-02 — Toy GRPO 右上角局部放大及统一背景
+
+- 变更 controlled_verification/{geometry_figures.py,gain_tradeoff.py,paper_style.py} 与 develop.md。4×4 Geometry 右上角绘制 Zoom 2.0× 正方形，复用三根更新向量，移动上方重叠计数，透明图例。三张图统一使用淡灰横网格，同时淡化成功率等高线和 20% 参考线。
+- 验证 bash controlled_verification/run_method.sh --grpo-only 通过 4 项单测、3 张独立 PNG 与 ZIP 格式校验。shasum -c 确认 batch_rank.csv、grpo_utility.csv 与改图前完全一致。Matplotlib 实测两轴放大倍率均为 2.0，方框不遮挡 ×2，目视检查三张单图，git diff --check 通过。
+- 范围限于本地 CPU 出图。局部图只包含 population gradient、Vanilla 和 DTV，位置适配当前 p50 示例。若更换样例需重查放大区域及标注。未改训练代码或访问 TPU。
