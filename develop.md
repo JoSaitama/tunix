@@ -14224,3 +14224,17 @@ This file tracks engineering changes made in this repository.
 - 修改 controlled_verification/geometry_figures.py、controlled_verification/gain_tradeoff.py 和 develop.md。将 Zoom 2.0× 移至左上角，恢复两处重合计数的右侧标注。Sweep 20% 参考线贯穿纵轴全高，两个收益值分列两侧，透明图例留出线的通道。
 - bash controlled_verification/run_method.sh --grpo-only 通过 4 项测试与 3 张独立 PNG 校验。Matplotlib 核验左上角正方形两轴均为 2 倍，参考线与上下边界齐平且避开图例及数值。shasum -c 核对 batch_rank.csv、grpo_utility.csv 和 tradeoff PNG 完全一致。git diff --check 通过。
 - 仅在本地 CPU 核验当前论文图。未更改训练或连接节点，服务器字体若不同，文字间距可能略有区别。
+
+## 2027-01-02 — Gemma 起点的配对 GRPO 梯度验证
+
+- 新增 controlled_verification/gemma_step0.py。修改 my_example/rebuttal/utility_runtime.py，仅在显式 initial_policy=True 且 checkpoint=None 时跳过恢复。同步更新 develop.md。正式训练、配置和启动脚本保持原样。
+- 从 Gemma-3-1B-IT 和新初始化的 LoRA 出发。每题生成 4 条回答，Clean 和 20% rank reversal 复用相同回答。独立干净题只用于测量。分别记录每题与整批的 policy gradient cancellation、独立一阶效用、分母固定为 16 的差值、每题等量随机过滤的精确期望、实际反转题数和参数一致性。结果写入 logs/gemma_step0 下的新目录。
+- 本地验证通过。用 NumPy 环境执行 python -B -m controlled_verification.gemma_step0 --mode plan，默认 32 道候选题和 64 道独立题，共 384 条回答。--heldout-prompts 4 按预期被拒绝。用 python -B 临时合成数据测试验证 AST、恢复入口保护、全保留、固定分母、随机对照与穷举一致、零梯度和完全抵消。模拟运行 smoke 和 score 验证只生成一次、无有效反转的告警、CSV 行数、JSON 序列化和禁止覆盖。git diff --check 检查本次代码。
+- 未连接 TPU，未执行真实模型、训练或推送。待在单 worker 四芯片验证 --mode smoke，再用 --mode score 试跑。起点仅代表新初始化策略。独立目标是固定回答的干净 policy surrogate，投影为一阶代理，不能据此报告 AdamW 实际单步收益或最终准确率。区间以当前起点和独立梯度为条件，稀少的过滤或反转可能需要更大的样本。
+
+## 2027-01-02 — Gemma 起点单 worker 四个独立 chip
+
+- 修改 controlled_verification/gemma_step0.py、my_example/rebuttal/utility_runtime.py 和 develop.md。起点验证按 chip 启动独立进程，隔离设备、端口和输出。每个进程加载一次模型，采用 (1, 1) mesh，原 checkpoint 验证仍要求四个本地设备。未改动训练入口。
+- 默认 score 每个 chip 处理 25 个配对 batch。全局不重复取 400 道候选题，每批 4 题 × 4 个回答。使用 100 个按全局 batch 编号派生的 rollout seed。两种奖励条件与各方法共用回答。每个进程重复计算相同的 64 题独立参考，汇总前检查数据划分、LoRA、独立梯度摘要、参数不变性和批次覆盖。全量统计包含未过滤的平局，按 batch 做配对 bootstrap。
+- 验证通过。python -B -m controlled_verification.gemma_step0 --mode plan 确认默认 100 批。临时 NumPy 模拟脚本 dtv_step0_parallel_501.py 用真实 spawn 进程和模拟模型执行 smoke、score，核对四个独立端口、4 和 100 个唯一批次、CSV 行数、配对、覆盖保护和独立梯度不一致时拒绝汇总。另检查 40 批分配与非法参数拒绝。git diff --check 通过。
+- 尚未提交、推送或连接 TPU。单芯片 HBM、libtpu 并发、实际采样和跨进程梯度一致性待四进程 smoke 验证。结果仅是一组固定起点和固定独立参考下的配对一阶投影，不能解释为独立训练种子或实际参数更新收益。

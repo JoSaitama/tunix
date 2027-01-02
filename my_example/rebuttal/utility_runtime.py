@@ -60,7 +60,12 @@ def production_per_unit_logps(compute, pad_id, eos_id):
 
 
 class UtilityRuntime:
-    def __init__(self, args, checkpoint, output):
+    def __init__(self, args, checkpoint, output, *, initial_policy=False, single_chip=False):
+        # An absent path must never silently change a checkpoint audit into step 0.
+        if initial_policy != (checkpoint is None):
+            raise ValueError("initial_policy requires checkpoint=None and vice versa")
+        if single_chip and not initial_policy:
+            raise ValueError("single-chip execution is only enabled for the step-zero audit")
         import jax
         import jax.numpy as jnp
         from flax import nnx
@@ -89,11 +94,12 @@ class UtilityRuntime:
         self.topology = {"process_count": jax.process_count(), "process_index": jax.process_index(),
                          "device_count": jax.device_count(), "local_device_count": jax.local_device_count(),
                          "devices": [str(device) for device in jax.local_devices()]}
-        if self.topology["process_count"] != 1 or self.topology["device_count"] != 4 or \
-                self.topology["local_device_count"] != 4 or any(
+        devices = 1 if single_chip else 4
+        if self.topology["process_count"] != 1 or self.topology["device_count"] != devices or \
+                self.topology["local_device_count"] != devices or any(
                     device.platform != "tpu" for device in jax.local_devices()):
-            raise ValueError("requires one process and four LOCAL TPU devices, not multiworker/CPU")
-        self.mesh, _ = make_mesh((4, 1))
+            raise ValueError(f"requires one process and {devices} local TPU device(s)")
+        self.mesh, _ = make_mesh((devices, 1))
         self.monitor = suppress_monitoring_scalars
         self.model_path = (str(Path(args.backbone_path).expanduser().resolve(strict=True))
                            if args.backbone_path else download_model(ModelConfig(model_id=args.model_id)))
@@ -105,17 +111,18 @@ class UtilityRuntime:
         if jax.tree.leaves(nnx.state(self.base, nnx.LoRAParam)):
             raise ValueError("reference backbone unexpectedly contains LoRA parameters")
         with self.mesh, self.monitor(jax):
-            target = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=x.sharding),
-                                  nnx.state(self.actor, nnx.LoRAParam))
-            checkpointer = ocp.StandardCheckpointer()
-            try:
-                restored = checkpointer.restore(str(checkpoint / "model_params"), target=target)
-            finally:
-                checkpointer.close()
-            nnx.update(self.actor, restored)
+            if not initial_policy:
+                target = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=x.sharding),
+                                      nnx.state(self.actor, nnx.LoRAParam))
+                checkpointer = ocp.StandardCheckpointer()
+                try:
+                    restored = checkpointer.restore(str(checkpoint / "model_params"), target=target)
+                finally:
+                    checkpointer.close()
+                nnx.update(self.actor, restored)
             self._snapshot = ParameterSnapshot(nnx.state(self.actor, nnx.LoRAParam))
             self.initial_summary = parameter_summary(jax, self.snapshot)
-            if parameter_summary(jax, restored)["sha256"] != self.initial_summary["sha256"]:
+            if not initial_policy and parameter_summary(jax, restored)["sha256"] != self.initial_summary["sha256"]:
                 raise ValueError("actor parameters differ from restored checkpoint")
         self.tokenizer = tokenizer_adapter.Tokenizer(tokenizer_path=args.tokenizer_path)
         self.pad_id, self.eos_id = self.tokenizer.pad_id(), self.tokenizer.eos_id()
@@ -216,7 +223,7 @@ class UtilityRuntime:
             count = sum(jnp.count_nonzero(x) for x in jax.tree.leaves(delta))
             return changed, delta, norm, clip, count
         self.perturb = perturb
-        self.snapshot_memory("restored_model")
+        self.snapshot_memory("initial_policy" if initial_policy else "restored_model")
 
     @property
     def snapshot(self):
@@ -280,7 +287,8 @@ class UtilityRuntime:
         from my_example.audit_grpo_checkpoint_restore import write_report
         write_report(self.output / "hbm_report.json", {
             "phases": self.phases, "topology": self.topology,
-            "headroom_verified": all(len(p["peak_headroom_fractions"]) == 4 for p in self.phases),
+            "headroom_verified": all(len(p["peak_headroom_fractions"]) == self.topology["local_device_count"]
+                                     for p in self.phases),
             "scope": "observed audit execution peaks; not a guarantee for arbitrary inputs",
         })
         if headroom and min(headroom) < self.args.min_headroom_fraction:
