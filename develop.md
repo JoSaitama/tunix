@@ -14238,3 +14238,9 @@ This file tracks engineering changes made in this repository.
 - 默认 score 每个 chip 处理 25 个配对 batch。全局不重复取 400 道候选题，每批 4 题 × 4 个回答。使用 100 个按全局 batch 编号派生的 rollout seed。两种奖励条件与各方法共用回答。每个进程重复计算相同的 64 题独立参考，汇总前检查数据划分、LoRA、独立梯度摘要、参数不变性和批次覆盖。全量统计包含未过滤的平局，按 batch 做配对 bootstrap。
 - 验证通过。python -B -m controlled_verification.gemma_step0 --mode plan 确认默认 100 批。临时 NumPy 模拟脚本 dtv_step0_parallel_501.py 用真实 spawn 进程和模拟模型执行 smoke、score，核对四个独立端口、4 和 100 个唯一批次、CSV 行数、配对、覆盖保护和独立梯度不一致时拒绝汇总。另检查 40 批分配与非法参数拒绝。git diff --check 通过。
 - 尚未提交、推送或连接 TPU。单芯片 HBM、libtpu 并发、实际采样和跨进程梯度一致性待四进程 smoke 验证。结果仅是一组固定起点和固定独立参考下的配对一阶投影，不能解释为独立训练种子或实际参数更新收益。
+
+## 2027-01-02 — 发布 Group GRPO 论文三张独立图
+
+- 发布 controlled_verification/run_method.sh 的 --paper-group 入口，以及同目录的 group_paper.py、group_rank.py、group_quadrants.py、group_seed_gallery.py、geometry_figures.py、gain_tradeoff.py、test_group_rank.py、README.md、GRPO_GROUP_GUIDE.md。同步更新 .gitignore 和 develop.md。保留 --grpo-only 原入口，未改动 Gemma 或训练代码。
+- 本地 CPU 执行 bash controlled_verification/run_method.sh --paper-group，8 项测试通过，完成 1000 个种子、每种子 2048 批的计算。核验 63 行汇总、ZIP 和 3 张 1770 × 1560、300 dpi PNG。基于远端最新提交的临时副本通过 bash -n 和 8 项测试，用相同 NPZ 重绘后与三张原图逐字节一致。
+- 未连接 TPU。服务器字体可能影响排版。Seed 647 仅用于几何示意，另外两图使用全部 1000 个种子。

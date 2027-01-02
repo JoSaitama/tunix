@@ -3,8 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 077
-if [[ $# -gt 1 || ( $# -eq 1 && $1 != --clean-old-runs && $1 != --batch-study && $1 != --grpo-only ) ]]; then
-    echo "Usage: bash controlled_verification/run_method.sh [--grpo-only | --clean-old-runs | --batch-study]" >&2
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --clean-old-runs && $1 != --batch-study && $1 != --paper-group && $1 != --group-only && $1 != --grpo-only ) ]]; then
+    echo "Usage: bash controlled_verification/run_method.sh [--paper-group | --group-only | --grpo-only | --clean-old-runs | --batch-study]" >&2
     exit 2
 fi
 root=${CV_PROJECT_ROOT:-$PWD}
@@ -13,7 +13,13 @@ data="$plots/dtv_data"
 cache="$root/logs/.dtv-cache"
 mkdir -p "$data" "$cache"
 echo "Figures: $plots"
-trap 'echo "$?" > "$data/exit_code"' EXIT
+prefix=""
+if [[ ${1:-} == --group-only ]]; then
+    prefix=group_
+elif [[ ${1:-} == --paper-group ]]; then
+    prefix=paper_group_
+fi
+trap 'echo "$?" > "$data/${prefix}exit_code"' EXIT
 export MPLCONFIGDIR="$cache/mpl" MPLBACKEND=Agg PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
 export CV_METHOD_OUTPUT="$plots"
@@ -51,6 +57,15 @@ run_method() {
     plot_python
     "$py" -c 'import sys,numpy,matplotlib,PIL; print(sys.executable,sys.version,numpy.__version__,matplotlib.__version__,PIL.__version__)'
     "$py" -m unittest -v controlled_verification.test_toy_grpo
+    if [[ ${1:-} == --group-only || ${1:-} == --paper-group ]]; then
+        "$py" -m unittest -v controlled_verification.test_group_rank
+        if [[ $1 == --paper-group ]]; then
+            "$py" -m controlled_verification.group_paper
+        else
+            "$py" -m controlled_verification.group_rank
+        fi
+        return
+    fi
     if [[ ${1:-} == --grpo-only ]]; then
         "$py" -m controlled_verification.batch_rank --grpo-only
         return
@@ -63,8 +78,12 @@ run_method() {
         "$py" -m controlled_verification.cleanup_runs "$root"
     fi
 }
-run_method "$@" 2>&1 | tee "$data/run.log"
-if [[ ${1:-} == --grpo-only ]]; then
+run_method "$@" 2>&1 | tee "$data/${prefix}run.log"
+if [[ ${1:-} == --group-only ]]; then
+    echo "Completed: $plots/DTV_Group_GRPO_PNG.zip"
+elif [[ ${1:-} == --paper-group ]]; then
+    echo "Completed: $plots/DTV_Group_Paper_PNG.zip"
+elif [[ ${1:-} == --grpo-only ]]; then
     echo "Completed: $plots/DTV_GRPO_PNG.zip"
 elif [[ ${1:-} == --batch-study ]]; then
     echo "Completed: $plots/DTV_Batch_PNG.zip"

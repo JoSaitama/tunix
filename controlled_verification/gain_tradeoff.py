@@ -60,7 +60,7 @@ def gaussian_gap(d):
                                         for k in ("gain_at_mean", "mean_gain", "gap")})
 
 
-def sweep(ax, d, gaussian, batch=False):
+def sweep(ax, d, gaussian, batch=False, *, group=False, critical=2.04523):
     ax.axhline(0, color=st.BLUE, lw=1.9, ls=(0,(6,3)), label="Vanilla")
     ax.axvline(20, ymin=0 if batch else .13, color=st.GRAY, ls=":", lw=1,
                alpha=st.GRPO_GRID["alpha"] if batch else 1.)
@@ -70,7 +70,7 @@ def sweep(ax, d, gaussian, batch=False):
         delta = d["gain"][:, :, m] - d["gain"][:, :, 0]
         y = delta.mean(0)
         if gaussian or batch:
-            half = 2.04523 * delta.std(0, ddof=1) / np.sqrt(len(delta))
+            half = critical * delta.std(0, ddof=1) / np.sqrt(len(delta))
             ax.fill_between(x, y-half, y+half, color=c, alpha=.23, lw=0)
         ax.plot(x, y, color=c, label=METHODS[m], lw=1.9, ls="-" if m==1 else "--",
                 markevery=[Q], marker=marker, mec="white", mew=.65, ms=8)
@@ -80,6 +80,10 @@ def sweep(ax, d, gaussian, batch=False):
         else:
             offset = (0, 13) if m == 2 else ((12, -25) if gaussian else (0, -27))
             align = "center"
+        if group and m == 1:
+            offset, align = (-6, -22), "right"
+        if group and m == 2 and len(delta) >= 1000:
+            offset = (-6, 15)
         ax.annotate(f"{y[Q]:+.4f}", (20,y[Q]), xytext=offset,
                     ha=align, textcoords="offset points", fontsize=15)
     ax.set(xlim=(0,50), xticks=range(0,51,10),
@@ -99,11 +103,15 @@ def sweep(ax, d, gaussian, batch=False):
               handletextpad=.35, columnspacing=.85, borderpad=.2, borderaxespad=.4, **layout)
 
 
-def tradeoff(ax, d, gaussian, batch=False):
+def tradeoff(ax, d, gaussian, batch=False, *, group_axes=None):
     ax.grid(True, axis="x", lw=.7, alpha=.18)
     ax.set_xlabel("Gradient variance", fontsize=20, labelpad=6)
     ax.set_ylabel("Clean loss decrease" if gaussian else "Return gain (pp)", fontsize=19)
-    if gaussian:
+    if group_axes:
+        limits, offsets = group_axes
+        ax.set_ylabel("One-step gain", fontsize=18)
+        ax.set(**limits)
+    elif gaussian:
         ax.set(xlim=(.2,.84), ylim=(.088,.196), xticks=np.arange(.2,.81,.1),
                yticks=np.arange(.10,.19,.02))
         offsets = [(14, 0), (-22,-31), (-18,31)]
@@ -123,7 +131,8 @@ def tradeoff(ax, d, gaussian, batch=False):
         for values, limits in ((x, ax.get_xlim()), (y, ax.get_ylim())):
             assert limits[0] < values.min() and values.max() < limits[1]
         if gaussian or batch:
-            ax.scatter(x, y, s=7, color=color, alpha=.25, linewidths=0, zorder=2)
+            ax.scatter(x, y, s=7, color=color, alpha=.06 if len(x) >= 1000 else .25,
+                       linewidths=0, zorder=2)
             ax.errorbar(a,b,xerr=x.std(ddof=1),yerr=y.std(ddof=1),fmt="none",
                         ecolor=color,capsize=4,capthick=1.2,lw=1.5,zorder=3)
         ax.plot(a,b,marker=("o","D","s")[m],ms=5 if gaussian or batch else 8,color=color,zorder=4)

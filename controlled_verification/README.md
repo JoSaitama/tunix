@@ -1,6 +1,30 @@
 # DTV controlled verification
 
-## Toy GRPO for the Method section
+## Three Group GRPO panels for the Method section
+
+Run `bash controlled_verification/run_method.sh --paper-group` from the repository root.
+It writes three separate `Rank_group_paper_*.png` files and `DTV_Group_Paper_PNG.zip`
+under `logs/plots/`. The run log, per-seed arrays and summary CSV are in
+`logs/plots/dtv_data/` with the prefix `paper_group_`.
+
+All three panels use within-prompt scoring, shaped rewards and initial success
+probabilities of 20%, 40%, 60% and 80%. Geometry illustrates seed 647, chosen
+by projected quadrant pattern among examples with one group selected for rank
+reversal. Sweep and tradeoff use all 1,000 simulation seeds (30 through 1029),
+including batches without filtering. Each seed uses 2,048 sampled batches with
+binomial mixing over the number of groups selected. Gains are percentage points of
+expected success probability. Sweep shows paired differences against Vanilla
+and pointwise 95% Monte Carlo intervals. Tradeoff shows absolute one-step gains
+at 20% reversal probability and error bars of ±1 SD across simulation seeds.
+Use the caption to distinguish the selected illustration from these estimates.
+
+## Group-scored Toy GRPO
+
+Run `bash controlled_verification/run_method.sh --group-only` to generate nine standalone
+PNGs in `logs/plots/DTV_Group_GRPO_PNG.zip`. See [GRPO_GROUP_GUIDE.md](GRPO_GROUP_GUIDE.md)
+for the binary, shaped and heterogeneous controls, evaluation units and limitations.
+
+## Batch-scored Toy GRPO for the Method section
 
 Run `bash controlled_verification/run_method.sh --grpo-only` from the repo root.
 The CPU runner writes `logs/plots/DTV_GRPO_PNG.zip` containing exactly three

@@ -19,10 +19,10 @@ V,D,RED,GREY=st.BLUE,st.ORANGE,st.RED,st.GRAY
 FIX="#19805F"
 
 
-def _update_inset(ax, updates):
+def _update_inset(ax, updates, window=None, filtered=(), low_label=False):
     """Magnify the same projected logit steps without rescaling individual arrows."""
     zoom = 2.0
-    x, y, width = -.0025, -.010, .030
+    x, y, width = window or (-.0025, -.010, .030)
     # Main axes use equal data scales. Specify the inset in those same units.
     side = zoom * width
     left = ax.get_xlim()[0] + .004
@@ -33,12 +33,20 @@ def _update_inset(ax, updates):
         spine.set(color="#777777", linewidth=.8)
     inset.axhline(0, color="#CCCCCC", lw=.7)
     inset.axvline(0, color="#CCCCCC", lw=.7)
+    for v in filtered:
+        if x < gr.ETA*v[0] < x+width and y < gr.ETA*v[1] < y+width:
+            inset.annotate("", xy=gr.ETA*v, xytext=(0, 0), zorder=4,
+                           arrowprops=dict(arrowstyle="-|>", lw=1.2, color=RED,
+                                           mutation_scale=6, shrinkA=0, shrinkB=0))
     for vector, color, z in updates:
+        # In group examples the two finite steps nearly coincide.
+        lw, head = (2.5, 16) if window is None else ((2.9, 12) if color == D else (1.6, 8))
         inset.annotate("", xy=gr.ETA * vector, xytext=(0, 0), zorder=z,
-                       arrowprops=dict(arrowstyle="-|>", lw=2.5, color=color,
-                                       mutation_scale=16, shrinkA=0, shrinkB=0))
+                       arrowprops=dict(arrowstyle="-|>", lw=lw, color=color,
+                                       mutation_scale=head, shrinkA=0, shrinkB=0))
     inset.scatter([0], [0], c="black", s=13, zorder=8)
-    inset.text(.93, .92, f"Zoom {zoom:.1f}×", ha="right", va="top",
+    inset.text(.93, .04 if low_label else .92, f"Zoom {zoom:.1f}×", ha="right",
+               va="bottom" if low_label else "top",
                fontsize=11, color="#555555", transform=inset.transAxes)
     ax.add_patch(Rectangle((x, y), width, width, fill=False, ls=(0, (3, 2)),
                            lw=.85, ec="#808080", zorder=2.4))
@@ -47,7 +55,7 @@ def _update_inset(ax, updates):
                                   color="#888888", lw=.85, zorder=2.3))
 
 
-def draw_geometry(ax, is_gauss, batch_example=None):
+def draw_geometry(ax, is_gauss, batch_example=None, *, group_view=None):
     if is_gauss:
         with np.load(ga.OUT/"geometry_data.npz") as z:
             g,keep=z["updates"],z["keep"]
@@ -60,17 +68,19 @@ def draw_geometry(ax, is_gauss, batch_example=None):
     elif batch_example is not None:
         # Only the drawing is projected. Scoring and gains use all four logits.
         pi, samples, keep = batch_example
-        clean = pi * (np.array([1, 1, 0, 0])-pi[:2].sum())
+        clean = (group_view["target"] if group_view else
+                 pi * (np.array([1, 1, 0, 0])-pi[:2].sum()))
         e1 = clean / np.linalg.norm(clean)
         residual = samples.mean(0) - e1*(samples.mean(0) @ e1)
         basis = np.column_stack((e1, residual / np.linalg.norm(residual)))
         np.testing.assert_allclose(basis.T @ basis, np.eye(2), atol=1e-12)
         g, ref = samples @ basis, clean @ basis
-        bounds=(-.088,.092,-.066,.096)
+        bounds = group_view["bounds"] if group_view else (-.088,.092,-.066,.096)
         ticks=([-.05,0,.05],[-.05,0,.05])
         labels=("Gradient-aligned component", "Orthogonal component")
         def surface(x):
-            return gr.success(pi,x.reshape(-1,2)@basis.T).reshape(x.shape[:2])
+            evaluate = group_view["objective"] if group_view else gr.success
+            return evaluate(pi, x.reshape(-1,2)@basis.T).reshape(x.shape[:2])
     else:
         # First group in lexicographic enumeration with a negative DTV score.
         pi=np.full(4,.25)
@@ -110,27 +120,40 @@ def draw_geometry(ax, is_gauss, batch_example=None):
             arrowstyle="-|>",lw=width,color=color,mutation_scale=head,shrinkA=0,shrinkB=0),zorder=z)
     for v,k in zip(g,keep):
         if np.linalg.norm(v) > 1e-12:
-            arrow(v,"#999999" if k else RED,1.25,12,2)
-    if batch_example is not None:
+            small = group_view and not k and np.linalg.norm(v) < .05
+            arrow(v,"#999999" if k else RED,1.25,5 if small else 12,3 if group_view and not k else 2)
+    counts_in_legend = group_view and group_view.get("counts_in_legend", False)
+    if batch_example is not None and not counts_in_legend:
         # Multiplicities of coincident nonzero arrows in the projected batch.
         directions, counts = np.unique(g.round(12), axis=0, return_counts=True)
         for v, n in zip(directions, counts):
             if n > 1 and np.linalg.norm(v) > 1e-12:
-                ax.annotate(r"$\times %d$" % n, gr.ETA*v, xytext=(2,3),
+                shift = (2, 3)
+                if group_view:
+                    shift = group_view["label_offsets"].get(n, shift)
+                ax.annotate(r"$\times %d$" % n, gr.ETA*v, xytext=shift,
                             textcoords="offset points", fontsize=13, color=GREY)
     updates = [(ref,"black",5),(g[keep].mean(0),D,6),(g.mean(0),V,7)]
     if batch_example is not None:
-        _update_inset(ax, updates)
+        _update_inset(ax, updates, group_view["window"] if group_view else None,
+                      g[~keep] if group_view else (),
+                      group_view and group_view["low_label"])
     for vector,color,z in updates:
-        arrow(vector,color,2.7,18,z)
+        if group_view:
+            arrow(vector, color, 2.8 if color == D else 1.7, 12 if color == D else 8, z)
+        else:
+            arrow(vector,color,2.7,18,z)
     ax.scatter([0],[0],c="black",s=17,zorder=8)
     if not is_gauss and batch_example is None:
         ax.text(.038,.028,r"$\times 2$",color=RED,fontsize=15)
     reference = "Population gradient" if batch_example is not None else ("Clean" if is_gauss else "Clean proj.")
     keys=[(reference,"black"),("Vanilla",V),("DTV",D),
           ("Kept","#999999"),("Filtered",RED)]
+    if counts_in_legend:
+        keys[-2:] = [(f"Kept ({keep.sum()})", "#999999"), (f"Filtered ({(~keep).sum()})", RED)]
+    corner = group_view.get("legend_loc", "lower right") if group_view else "lower right"
     ax.legend(handles=[plt.Line2D([],[],color=c,label=n,lw=2) for n,c in keys],
-              loc="lower right",fontsize=14 if batch_example is not None else 15,
+              loc=corner,fontsize=12 if group_view else 14 if batch_example is not None else 15,
               handlelength=1.1,handletextpad=.4,labelspacing=.16,borderpad=.25,
               frameon=batch_example is None,framealpha=.90,edgecolor="none",borderaxespad=.25)
 
